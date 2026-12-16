@@ -16,8 +16,26 @@ final class VoxTapDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Quit Without Saving")
             guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         }
-        guard controller.phase.isBusy else { return .terminateNow }
-        controller.onSettled = { sender.reply(toApplicationShouldTerminate: true) }
+        let controller = self.controller
+        guard controller.phase.isBusy else {
+            guard controller.processing.hasDelivery else { return .terminateNow }
+            let alert = NSAlert()
+            alert.messageText = "A recording is still being converted"
+            alert.informativeText = "If you quit now, VoxTap keeps the original CAF and does not create the converted file."
+            alert.addButton(withTitle: "Finish and Quit")
+            alert.addButton(withTitle: "Quit Now")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                controller.finishDeliveries { sender.reply(toApplicationShouldTerminate: true) }
+                return .terminateLater
+            case .alertSecondButtonReturn: return .terminateNow
+            default: return .terminateCancel
+            }
+        }
+        controller.onSettled = {
+            controller.finishDeliveries { sender.reply(toApplicationShouldTerminate: true) }
+        }
         controller.stop()
         return .terminateLater
     }

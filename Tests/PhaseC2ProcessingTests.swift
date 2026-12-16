@@ -4,7 +4,10 @@ import XCTest
 @testable import voxtap
 
 func c2Fixture() throws -> URL {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("VoxTap-C2-\(UUID())", isDirectory: true)
+    // VOXTAP_TEST_DIR places fixtures on another volume, for example a case-sensitive or Trash-less one.
+    let root = ProcessInfo.processInfo.environment["VOXTAP_TEST_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        ?? FileManager.default.temporaryDirectory
+    let url = root.appendingPathComponent("VoxTap-C2-\(UUID())", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
     return url
 }
@@ -354,8 +357,14 @@ final class AudioProcessingTests: XCTestCase {
         let existing = directory.appendingPathComponent("Clip.wav")
         try Data("keep".utf8).write(to: existing)
         for name in ["Clip.wav", "clip.wav", "CLIP.WAV"] {
-            XCTAssertThrowsError(try AudioProcessor.process(AudioProcessingRequest(source: source, format: .wav,
-                destination: directory.appendingPathComponent(name))))
+            let candidate = directory.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                XCTAssertThrowsError(try AudioProcessor.process(AudioProcessingRequest(source: source, format: .wav, destination: candidate)))
+            } else {
+                // On a case-sensitive volume this is a distinct, valid filename, not a collision.
+                try AudioProcessor.process(AudioProcessingRequest(source: source, format: .wav, destination: candidate))
+                try FileManager.default.removeItem(at: candidate)
+            }
         }
         XCTAssertEqual(try Data(contentsOf: existing), Data("keep".utf8))
         let output = directory.appendingPathComponent("cancelled.flac")

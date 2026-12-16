@@ -23,17 +23,24 @@ struct CaptureIndex: Decodable, Sendable {
     let errors: [String]?
     let warnings: [String]?
     let sampleContinuityObserved: Bool?
+    let termination: String?
+
+    /// Mirrors `SessionManifest.finishedNormally` for a capture whose errors did not end the recording.
+    var finishedWithCaptureErrors: Bool {
+        status == "incomplete" && termination == "user" && (writer?.framesWritten ?? 0) > 0 &&
+            fileVerification?.storedFrames == writer?.framesWritten
+    }
 }
 
 struct LibraryRecording: Identifiable, Sendable {
     enum Status: String, CaseIterable, Identifiable, Sendable {
-        case complete = "Complete", incomplete = "Incomplete", interrupted = "Interrupted",
+        case complete = "Complete", warnings = "Complete with warnings", incomplete = "Incomplete", interrupted = "Interrupted",
              failed = "Failed", unknown = "Unknown", missing = "Missing file"
         var id: Self { self }
         var icon: String {
             switch self {
             case .complete: "checkmark.circle"
-            case .incomplete, .interrupted, .failed: "exclamationmark.triangle"
+            case .warnings, .incomplete, .interrupted, .failed: "exclamationmark.triangle"
             case .unknown: "questionmark.circle"
             case .missing: "questionmark.folder"
             }
@@ -50,6 +57,7 @@ struct LibraryRecording: Identifiable, Sendable {
     let status: Status
     let metadataWarning: String?
     var renditions: [LinkedRendition] = []
+    var retainedOriginal: URL?
 
     struct LinkedRendition: Sendable, Identifiable {
         let rendition: AudioRendition
@@ -160,7 +168,7 @@ enum RecordingLibrary {
         var replacements = [URL]()
         for name in names where name.hasSuffix(".replace.json") && sessionID(name) != nil {
             let url = directory.appendingPathComponent(name)
-            if RecordingIdentity.read(url) != nil { replacements.append(url) }
+            if RecordingIdentity.read(url) != nil && !ProcessingStaging.isActive(url) { replacements.append(url) }
         }
         for url in replacements {
             do { try Replacement.recover(url, directory: directory) }
@@ -171,8 +179,15 @@ enum RecordingLibrary {
                 }
             }
         }
+        let deliveries = names.filter { $0.hasSuffix(".delivery.json") && sessionID($0) != nil }
+        for name in deliveries {
+            let url = directory.appendingPathComponent(name)
+            guard RecordingIdentity.read(url) != nil else { continue }
+            do { try DeliveryPublication.recover(url, directory: directory) }
+            catch { if let id = sessionID(name) { problems[id] = "A delivery needs attention. \(error.localizedDescription)" } }
+        }
         ProcessingStaging.cleanAbandoned(in: directory, referenced: referencedStaging)
-        let refreshed = journals.isEmpty && replacements.isEmpty ? names
+        let refreshed = journals.isEmpty && replacements.isEmpty && deliveries.isEmpty ? names
             : try fm.contentsOfDirectory(atPath: directory.path).filter { !$0.hasPrefix(".") }
 
         for name in refreshed {
@@ -188,7 +203,7 @@ enum RecordingLibrary {
                     byIdentity[identity] = name
                     if let id = sessionID(name) { identities.insert(id) }
                 } else if let id = sessionID(name), url.pathExtension == "json", !name.hasSuffix(".rename.json"),
-                          !name.hasSuffix(".replace.json"),
+                          !name.hasSuffix(".replace.json"), !name.hasSuffix(".delivery.json"),
                           RecordingIdentity.read(url) != nil {
                     identities.insert(id)
                     do {
@@ -245,7 +260,25 @@ enum RecordingLibrary {
                                          date: report?.startedAt ?? details?.createdAt ?? report?.attemptedAt ?? file?.date ?? .distantPast,
                                          bytes: file?.bytes ?? 0, status: state, metadataWarning: problems[id])
             entry.renditions = linkedRenditions
+            if let retained = details?.retainedOriginal,
+               let name = byIdentity[retained.identity], let original = audio[name],
+               linked.insert(name).inserted {
+                entry.retainedOriginal = original.url
+            }
             entries.append(entry)
+        }
+        // The same holds for a replacement whose output is published but not yet committed.
+        for name in names where name.hasSuffix(".replace.json") && sessionID(name) != nil {
+            let url = directory.appendingPathComponent(name)
+            guard ProcessingStaging.isActive(url), let journal = try? SessionFiles.read(Replacement.Journal.self, from: url),
+                  let output = journal.derivative.audioFilename, audio[output]?.identity == journal.stagedIdentity else { continue }
+            linked.insert(output)
+        }
+        for name in deliveries {
+            let url = directory.appendingPathComponent(name)
+            guard ProcessingStaging.isActive(url), let journal = try? DeliveryPublication.read(url, directory: directory),
+                  let entry = audio[journal.destination], entry.identity == journal.destinationIdentity else { continue }
+            linked.insert(journal.destination)
         }
         for (name, item) in audio where !linked.contains(name) {
             let identity = item.identity
@@ -283,7 +316,7 @@ enum RecordingLibrary {
     private static func status(_ url: URL, report: CaptureIndex?, derivation: AudioDerivation?) -> LibraryRecording.Status {
         let name = url.lastPathComponent.lowercased()
         if name.hasSuffix(".inprogress.caf") { return .interrupted }
-        if name.hasSuffix(".incomplete.caf") { return .incomplete }
+        if name.hasSuffix(".incomplete.caf"), report?.status == nil { return .incomplete }
         if report == nil, let derivation {
             // A derivative keeps its source's capture integrity; it is never presented as a new capture.
             let source = derivation.sourceCaptureStatus.lowercased()
@@ -291,7 +324,8 @@ enum RecordingLibrary {
         }
         switch report?.status {
         case "complete": return .complete
-        case "incomplete": return .incomplete
+        case "incomplete":
+            return report?.finishedWithCaptureErrors == true && !name.hasSuffix(".incomplete.caf") ? .warnings : .incomplete
         case "failed": return .failed
         default: return .unknown
         }

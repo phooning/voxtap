@@ -454,14 +454,18 @@ struct RecordingInspector: View {
     }
 
     @ViewBuilder private var versions: some View {
-        if !entry.renditions.isEmpty || (entry.metadata?.originalArchive == "Trash" && entry.derivation == nil) {
+        if !entry.renditions.isEmpty || entry.retainedOriginal != nil || (entry.metadata?.originalArchive == "Trash" && entry.derivation == nil) {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Versions").font(.headline)
                 if let audio = entry.audio {
-                    versionRow(role: entry.derivation == nil ? "Original" : "Recording", label: entry.formatLabel ?? audio.pathExtension.uppercased(),
+                    let primaryIsDelivery = entry.renditions.contains { $0.url == audio }
+                    versionRow(role: primaryIsDelivery ? "Delivery" : entry.derivation == nil ? "Original" : "Recording", label: entry.formatLabel ?? audio.pathExtension.uppercased(),
                                detail: entry.metadata?.originalArchive == "Trash" ? "Native original moved to the Trash" : nil, url: audio)
                 }
-                ForEach(entry.renditions) { item in
+                if let original = entry.retainedOriginal {
+                    versionRow(role: "Original", label: "Native CAF", detail: "Retained after interrupted or unsuccessful cleanup", url: original)
+                }
+                ForEach(entry.renditions.filter { $0.url == nil || $0.url != entry.audio }) { item in
                     let rendition = item.rendition
                     let detail = (item.url == nil ? "File missing · " : "") + (rendition.policy.isExact ? "Exact samples" : "Quantized")
                         + " · verified" + (rendition.counters.saturatedSamples > 0 ? " · \(rendition.counters.saturatedSamples.formatted()) saturated" : "")

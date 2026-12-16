@@ -18,6 +18,8 @@ struct AppPreferences: Codable, Equatable {
     var favoriteSources: [String]?
     var recentSources: [String]?
     // Phase C.2 delivery preferences. Optional keys keep earlier stored preferences decodable.
+    // nil also means false for preferences written by earlier versions.
+    var appendRecordingDate: Bool?
     var outputFormat: String?
     var integerBits: Int?
     var autoConvert: Bool?
@@ -37,7 +39,10 @@ struct AppPreferences: Codable, Equatable {
     var flacCompressionLevel: Int { min(8, max(0, flacLevel ?? 5)) }
 
     var naming: SessionNaming {
-        SessionNaming(order: SessionNaming.Order(rawValue: order) ?? .dateFirst, includeSource: includeSource)
+        let saved = SessionNaming.Order(rawValue: order) ?? .dateFirst
+        let datedOrder: SessionNaming.Order = saved == .titleFirst ? .titleFirst : .dateFirst
+        return SessionNaming(order: appendRecordingDate == true ? datedOrder : .titleOnly,
+                             includeSource: includeSource)
     }
 }
 

@@ -21,11 +21,6 @@ struct RecorderView: View {
             }
         }
         .onChange(of: controller.sourceID) { _, _ in controller.selectSource() }
-        .alert("Couldn’t export diagnostics", isPresented: Binding(
-            get: { controller.exportError != nil }, set: { if !$0 { controller.exportError = nil } }
-        )) {} message: {
-            Text(controller.exportError ?? "")
-        }
     }
 
 }
@@ -253,7 +248,7 @@ private struct RecorderPanel: View {
                 RecorderTimer(elapsed: controller.menuElapsed, active: controller.phase.isBusy,
                               completed: controller.result?.manifest.duration)
                 Spacer()
-                let status = controller.result?.manifest.status.label ?? (controller.phase == .idle ? "Ready" : controller.phase.rawValue)
+                let status = controller.result?.manifest.outcomeLabel ?? (controller.phase == .idle ? "Ready" : controller.phase.rawValue)
                 Label(status, systemImage: phaseIcon)
                     .foregroundStyle(controller.phase == .recording ? Color.red : Color.secondary)
                     .fontWeight(.medium)
@@ -301,17 +296,21 @@ private struct RecorderPanel: View {
 
     private func completion(_ result: SessionResult) -> some View {
         let manifest = result.manifest
-        return GroupBox(manifest.status == .complete && !manifest.warnings.isEmpty ? "Complete with warnings" : manifest.status.label) {
+        return GroupBox(manifest.outcomeLabel) {
             VStack(alignment: .leading, spacing: 8) {
-                if let filename = manifest.outputFilename {
+                if let filename = controller.completionFiles.final?.lastPathComponent ?? manifest.outputFilename {
                     Text(filename).fontWeight(.medium).textSelection(.enabled)
-                    LabeledContent("Recorded duration", value: clockLabel(manifest.duration, fractional: true))
-                    if let bytes = manifest.outputBytes {
+                    LabeledContent("Recorded duration", value: clockLabel(controller.completionFiles.duration ?? manifest.duration, fractional: true))
+                    if let bytes = controller.completionFiles.bytes ?? manifest.outputBytes {
                         LabeledContent("File size", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                     }
-                    if let format = manifest.format { LabeledContent("Original format", value: "CAF · \(format.summary)") }
-                    LabeledContent("Capture integrity", value: manifest.status == .complete && manifest.capture.degraded == false
-                        ? "No detected capture errors" : manifest.status.label)
+                    if let format = manifest.format { LabeledContent("Captured as", value: "CAF · \(format.summary)") }
+                    // Lifecycle, container and capture integrity are separate facts; one never hides another.
+                    LabeledContent("Recording", value: manifest.termination == .interrupted ? "Interrupted" : "Stopped normally")
+                    LabeledContent("Recording file", value: manifest.containerFinalized
+                        ? "Finalized · \(manifest.writer.framesWritten.formatted()) frames verified" : "Not verified")
+                    LabeledContent("Capture integrity", value: manifest.errors.isEmpty && !manifest.capture.degraded
+                        ? "No detected capture errors" : "Errors detected, listed below")
                 }
                 ForEach(Array((manifest.errors + manifest.warnings).enumerated()), id: \.offset) { _, message in
                     Text(message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -437,8 +436,7 @@ private struct RecorderOutputFormat: View {
     @Bindable var controller: AppController
 
     var body: some View {
-        let preferences = controller.preferences
-        let format = preferences.deliveryFormat
+        let format = controller.recordingDeliveryFormat
         let negotiated = controller.recordingFormat
         let rate = negotiated?.sampleRate ?? 48_000
         let channels = negotiated?.channelCount ?? 2
@@ -447,12 +445,12 @@ private struct RecorderOutputFormat: View {
                 HStack {
                     Text("Output format").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     Spacer()
-                    Picker("Output format", selection: Binding(get: { controller.preferences.deliveryFormat },
+                    Picker("Output format", selection: Binding(get: { controller.recordingDeliveryFormat },
                                                                set: { controller.preferences.deliveryFormat = $0 })) {
                         ForEach(AudioOutputFormat.available) { Text($0.title).tag($0) }
                     }
                     .labelsHidden().fixedSize()
-                    .disabled(controller.phase == .finalizing)
+                    .disabled(controller.phase.isBusy)
                     .accessibilityLabel("Output format")
                 }
                 Text("\(AudioReader.rateLabel(rate)) · \(channels == 2 ? "Stereo" : "\(channels) channels") · \(format.compression)"
@@ -460,6 +458,18 @@ private struct RecorderOutputFormat: View {
                     .font(.callout)
                 Text(captureLine(negotiated)).font(.caption).foregroundStyle(.secondary)
                 Text(deliveryLine(format, rate: rate, channels: channels)).font(.caption).foregroundStyle(.secondary)
+                if format != .caf && controller.recordingConverts {
+                    Toggle("Delete original after successful conversion", isOn: Binding(get: {
+                        controller.deletesOriginalForRecording
+                    }, set: { controller.deleteOriginalOverride = $0 }))
+                    .controlSize(.small).disabled(controller.phase.isBusy)
+                    Text("For this recording only. The CAF moves to Trash after verification and metadata commit.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if format.integerBits != nil && controller.deletesOriginalForRecording {
+                        Text("Integer delivery may quantize Float32 samples. Keep CAF for exact native PCM.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
             }
             .padding(4)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -473,7 +483,6 @@ private struct RecorderOutputFormat: View {
     }
 
     private func deliveryLine(_ format: AudioOutputFormat, rate: Double, channels: Int) -> String {
-        let preferences = controller.preferences
         guard format != .caf else { return "No conversion needed · Native CAF is the delivered file" }
         let size: String
         if format.isCompressed {
@@ -483,8 +492,8 @@ private struct RecorderOutputFormat: View {
             size = "Delivery storage: \(ByteCountFormatter.string(fromByteCount: Int64(perHour), countStyle: .file))/hr"
                 + (format.integerBits == nil ? " if Float32" : "")
         }
-        let conversion = preferences.convertsAfterRecording ? "Converted after recording" : "Automatic conversion is off"
-        let original = preferences.keepsOriginal ? "Original CAF kept" : "Original CAF moved to Trash after verified delivery"
+        let conversion = controller.recordingConverts ? "Converted after recording" : "Automatic conversion is off"
+        let original = !controller.deletesOriginalForRecording ? "Original CAF kept" : "Original CAF moved to Trash after verified delivery"
         return "\(conversion) · \(size) · \(original)"
     }
 }
@@ -511,8 +520,10 @@ struct CompletionReview: View {
                     Label(playback.playing ? "Pause" : "Play", systemImage: playback.playing ? "pause.fill" : "play.fill")
                 }
                 Button { open(trim: true) } label: { Label("Trim…", systemImage: "scissors") }
+                    .disabled(controller.deliveryState?.isFinished == false)
                 Button { open(trim: false) } label: { Label("Convert…", systemImage: "arrow.triangle.2.circlepath") }
-                if let url = currentURL {
+                    .disabled(controller.deliveryState?.isFinished == false)
+                if let url = controller.completionFiles.final ?? currentURL {
                     Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 }
                 Button("Review in Library", action: review)
@@ -523,7 +534,8 @@ struct CompletionReview: View {
             .disabled(controller.phase.isBusy || controller.fileWorkBusy || currentURL == nil)
             if let state = controller.deliveryState {
                 HStack(alignment: .top) {
-                    ProcessingStateRow(state: state, format: controller.preferences.deliveryFormat)
+                    ProcessingStateRow(state: state, format: controller.processing.jobs.first { $0.id == controller.deliveryJob }?.request.format
+                        ?? controller.preferences.deliveryFormat)
                     Spacer()
                     if let id = controller.deliveryJob, !state.isFinished {
                         Button("Cancel Conversion") { controller.processing.cancel(id) }.controlSize(.small)
@@ -532,11 +544,13 @@ struct CompletionReview: View {
                 .font(.callout)
             }
         }
-        .task(id: result.manifest.id) {
-            guard let url = result.audioURL else { return }
-            playback.load(url, duration: result.manifest.duration)
+        .task(id: currentURL) {
+            guard let url = currentURL else { return }
+            waveform = nil
+            playback.load(url, duration: controller.completionFiles.duration ?? result.manifest.duration)
             let session = result.manifest.id
-            waveform = try? await reviewWork { try WaveformAnalyzer.load(url, sessionID: session) }
+            let loaded = try? await reviewWork { try WaveformAnalyzer.load(url, sessionID: session) }
+            if !Task.isCancelled { waveform = loaded }
         }
         .sheet(item: $trimSubject) { subject in
             TrimEditor(subject: subject, controller: controller) { id in
@@ -554,13 +568,12 @@ struct CompletionReview: View {
 
     /// The published native file, unless a verified delivery already replaced it.
     private var currentURL: URL? {
-        guard let url = result.audioURL else { return nil }
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        controller.result?.manifest.id == result.manifest.id ? controller.completionFiles.canonical : result.audioURL
     }
 
     private func open(trim: Bool) {
         playback.pause()
-        let subject = ProcessingSubject(result: result, directory: controller.directory)
+        let subject = ProcessingSubject(result: result, directory: result.audioURL?.deletingLastPathComponent() ?? controller.directory)
         if trim { trimSubject = subject } else { convertSubject = subject }
     }
 }

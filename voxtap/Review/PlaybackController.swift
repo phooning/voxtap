@@ -136,6 +136,10 @@ final class PlaybackController {
         player?.currentTime = position
     }
 
+    func close(ifPlaying url: URL) {
+        if file?.standardizedFileURL == url.standardizedFileURL { close() }
+    }
+
     func close() {
         pause()
         player?.stop()

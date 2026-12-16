@@ -45,7 +45,7 @@ struct AudioProcessingResult: Codable, Sendable, Equatable {
             parts.append("\(nonfinite.formatted()) nonfinite \(nonfinite == 1 ? "sample was" : "samples were") written as zero.")
         }
         guard !parts.isEmpty else { return nil }
-        return parts.joined(separator: " ") + " The original recording is unchanged. Use CAF or native WAV when exact floating-point preservation matters."
+        return parts.joined(separator: " ") + " Use CAF or native WAV when exact floating-point preservation matters."
     }
 
     var summary: String {

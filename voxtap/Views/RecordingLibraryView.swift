@@ -282,6 +282,7 @@ struct RecordingLibraryView: View {
         do {
             let scanned = try await reviewWork { try RecordingLibrary.scan(directory) }
             guard !Task.isCancelled else { return }
+            controller.metadata.discardSuperseded(by: scanned.compactMap(\.metadata), in: directory)
             entries = scanned
             entryRevision += 1
             selection = selection.filter { id in scanned.contains { $0.id == id } }

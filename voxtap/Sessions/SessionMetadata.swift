@@ -57,6 +57,12 @@ struct SessionMetadata: Codable, Sendable, Equatable {
     var renditions: [AudioRendition]?
     /// Where the native original went after a verified delivery or replacement, for example "Trash".
     var originalArchive: String?
+    struct RetainedOriginal: Codable, Sendable, Equatable {
+        let filename: String
+        let identity: RecordingIdentity
+    }
+    /// A committed delivery may retain this CAF if Trash fails or the app stops during cleanup.
+    var retainedOriginal: RetainedOriginal?
 
     init(sessionID: UUID = UUID(), title: String, source: String, date: Date = Date()) {
         self.sessionID = sessionID
@@ -68,7 +74,7 @@ struct SessionMetadata: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case metadataSchemaVersion, sessionID, title, createdAt, updatedAt, sourceApplication,
-             notes, tags, favorite, markers, audioFilename, audioIdentity, derivation, renditions, originalArchive
+             notes, tags, favorite, markers, audioFilename, audioIdentity, derivation, renditions, originalArchive, retainedOriginal
     }
 
     init(from decoder: Decoder) throws {
@@ -88,6 +94,7 @@ struct SessionMetadata: Codable, Sendable, Equatable {
         derivation = try values.decodeIfPresent(AudioDerivation.self, forKey: .derivation)
         renditions = try values.decodeIfPresent([AudioRendition].self, forKey: .renditions)
         originalArchive = try values.decodeIfPresent(String.self, forKey: .originalArchive)
+        retainedOriginal = try values.decodeIfPresent(RetainedOriginal.self, forKey: .retainedOriginal)
     }
 
     mutating func addMarker(frame: UInt64, estimated: Bool = false) {
@@ -97,11 +104,33 @@ struct SessionMetadata: Codable, Sendable, Equatable {
         markers.append(SessionMarker(sessionID: sessionID, frame: frame, label: "Marker \(number)", estimated: estimated))
     }
 
+    /// User-editable fields from `edits` over this copy. File associations, versions and provenance
+    /// belong to the publication transactions and are never overwritten by a pending inspector edit.
+    func applyingEdits(_ edits: SessionMetadata) -> SessionMetadata {
+        guard edits.sessionID == sessionID else { return self }
+        var item = self
+        item.title = edits.title
+        item.notes = edits.notes
+        item.tags = edits.tags
+        item.favorite = edits.favorite
+        item.markers = edits.markers
+        item.updatedAt = max(updatedAt, edits.updatedAt)
+        return item
+    }
+
     var titleForDisplay: String { SessionNaming().displayTitle(title, source: sourceApplication, date: createdAt) }
 }
 
 enum SessionFiles {
     private static let renameLock = NSLock()
+    /// Serializes read-modify-write of editable metadata between autosave, delivery, replacement and library recovery.
+    private static let metadataLock = NSRecursiveLock()
+
+    static func exclusively<T>(_ operation: () throws -> T) rethrows -> T {
+        metadataLock.lock()
+        defer { metadataLock.unlock() }
+        return try operation()
+    }
     struct RenameJournal: Codable {
         let previous: String
         let next: SessionMetadata
@@ -124,7 +153,8 @@ enum SessionFiles {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var value = encoder.singleValueContainer()
-            try value.encode(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date))
+            // The format truncates to milliseconds. Round, so saving an unchanged date again cannot shift it.
+            try value.encode(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date.addingTimeInterval(0.0005)))
         }
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(object).write(to: url, options: .atomic)
@@ -235,8 +265,8 @@ final class RecordingDraft: @unchecked Sendable {
         }
     }
 
-    func preview(title: String, date: Date, source: String) -> String {
-        naming.filename(title, source: source, date: date)
+    func preview(title: String, date: Date, source: String, fileExtension: String = ".caf") -> String {
+        naming.filename(title, source: source, date: date, extension: fileExtension)
     }
 
     func publish(_ pending: URL, started: Date, fileExtension: String) throws -> URL {

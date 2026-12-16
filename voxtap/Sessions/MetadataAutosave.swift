@@ -45,9 +45,15 @@ final class MetadataAutosave {
         scheduled.removeValue(forKey: key)?.cancel()
         guard var edit = edits[key], edit.state != .saved else { return true }
         do {
-            var item = edit.metadata
-            item.updatedAt = Date()
-            try write(item, key.directory)
+            let item = try SessionFiles.exclusively {
+                // A delivery or recovery may have changed the file association since this edit was staged.
+                let stored = try? SessionFiles.read(SessionMetadata.self,
+                    from: SessionFiles.url(key.directory, edit.metadata.sessionID, ".user.json"))
+                var item = stored?.applyingEdits(edit.metadata) ?? edit.metadata
+                item.updatedAt = Date()
+                try write(item, key.directory)
+                return item
+            }
             edit = Edit(metadata: item, state: .saved)
             savedRevision += 1
         } catch {
@@ -75,6 +81,14 @@ final class MetadataAutosave {
         scheduled.removeValue(forKey: key)?.cancel()
         edits[key] = Edit(metadata: metadata, state: .saved)
         savedRevision += 1
+    }
+
+    /// Drops saved copies that library recovery or another transaction has since superseded on disk.
+    func discardSuperseded(by stored: [SessionMetadata], in directory: URL) {
+        for item in stored {
+            let key = Key(directory: directory, recording: item.sessionID.uuidString)
+            if let edit = edits[key], edit.state == .saved, edit.metadata.updatedAt < item.updatedAt { edits.removeValue(forKey: key) }
+        }
     }
 
     func forgetSaved(_ key: Key) {

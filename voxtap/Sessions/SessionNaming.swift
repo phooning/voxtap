@@ -8,7 +8,7 @@ struct SessionNaming: Sendable {
         var id: Self { self }
     }
 
-    var order: Order = .dateFirst
+    var order: Order = .titleOnly
     var includeSource = false
     var timeZone = TimeZone.current
 
@@ -18,11 +18,12 @@ struct SessionNaming: Sendable {
     }
 
     func stem(_ title: String, source: String, date: Date) -> String {
-        let name = Self.sanitize(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? source : title)
+        let unnamed = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let name = Self.sanitize(unnamed ? source : Self.audioStem(title))
         let named = includeSource && !source.isEmpty && name.caseInsensitiveCompare(Self.sanitize(source)) != .orderedSame
             ? "\(name) — \(Self.sanitize(source))" : name
         let time = stamp(date, "yyyy-MM-dd_HH-mm-ss")
-        switch order {
+        switch effectiveOrder(title) {
         case .dateFirst: return "\(time) — \(named)"
         case .titleFirst: return "\(named) — \(time)"
         case .titleOnly: return named
@@ -32,12 +33,33 @@ struct SessionNaming: Sendable {
     func filename(_ title: String, source: String, date: Date, suffix: String = "", extension ext: String = ".caf") -> String {
         let value = stem(title, source: source, date: date)
         // Preserve a title-first timestamp even when a Unicode title exhausts the byte budget.
-        if order == .titleFirst {
+        if effectiveOrder(title) == .titleFirst {
             let ending = " — " + stamp(date, "yyyy-MM-dd_HH-mm-ss")
             return Self.fit(String(value.dropLast(ending.count)), suffix: ending + suffix + ext)
         }
         return Self.fit(value, suffix: suffix + ext)
     }
+
+    private func effectiveOrder(_ title: String) -> Order {
+        if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && order == .titleOnly {
+            return .dateFirst
+        }
+        return order
+    }
+
+    /// The selected format owns the extension, not the user's title.
+    static func audioStem(_ title: String) -> String {
+        var value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extensions: Set<String> = ["caf", "wav", "flac", "m4a", "alac"]
+        while extensions.contains((value as NSString).pathExtension.lowercased()) {
+            let next = (value as NSString).deletingPathExtension
+            guard !next.isEmpty, next != value else { break }
+            value = next
+        }
+        return value
+    }
+
+    static func outputStem(_ title: String) -> String { sanitize(audioStem(title)) }
 
     private func stamp(_ date: Date, _ format: String) -> String {
         let formatter = DateFormatter()

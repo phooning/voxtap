@@ -63,6 +63,29 @@ final class SessionProductTests: XCTestCase {
         XCTAssertTrue(bounded.hasSuffix(" — 1970-01-01_00-00-00 (101).incomplete.caf"))
     }
 
+    func testC21ExplicitNamesAndOptionalDates() throws {
+        let date = Date(timeIntervalSince1970: 0)
+        var preferences = AppPreferences()
+        XCTAssertFalse(preferences.appendRecordingDate == true)
+        var naming = preferences.naming
+        naming.timeZone = TimeZone(secondsFromGMT: 0)!
+        XCTAssertEqual(naming.filename("Piano Improvisation", source: "Discord", date: date), "Piano Improvisation.caf")
+        XCTAssertEqual(naming.filename("Klavier — 琴.FLAC", source: "Discord", date: date, extension: ".flac"), "Klavier — 琴.flac")
+        XCTAssertEqual(naming.filename("", source: "Discord", date: date), "1970-01-01_00-00-00 — Discord.caf")
+        preferences.appendRecordingDate = true
+        preferences.order = SessionNaming.Order.titleFirst.rawValue
+        naming = preferences.naming
+        naming.timeZone = TimeZone(secondsFromGMT: 0)!
+        XCTAssertEqual(naming.filename("Practice.wav", source: "Discord", date: date), "Practice — 1970-01-01_00-00-00.caf")
+        // A missing key in persisted preferences must not enable destructive cleanup or dating.
+        var legacy = preferences
+        legacy.appendRecordingDate = nil
+        legacy.keepOriginal = nil
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(legacy))
+        XCTAssertEqual(decoded.naming.order, .titleOnly)
+        XCTAssertTrue(decoded.keepsOriginal)
+    }
+
     func testConcurrentExclusivePublicationWithCollisions() async throws {
         let directory = try temporaryFixture()
         defer { try? FileManager.default.removeItem(at: directory) }

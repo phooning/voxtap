@@ -23,9 +23,14 @@ struct RecorderSettings: View {
             }.formStyle(.grouped).tabItem { Label("General", systemImage: "gearshape") }.tag("general")
 
             Form {
-                Picker("Filename order", selection: $controller.preferences.order) {
-                    ForEach(SessionNaming.Order.allCases) { order in Text(order.rawValue).tag(order.rawValue) }
-                }
+                Toggle("Append recording date", isOn: preference(\.appendRecordingDate, default: false))
+                Picker("Date placement", selection: Binding(get: {
+                    controller.preferences.order == SessionNaming.Order.titleFirst.rawValue
+                        ? SessionNaming.Order.titleFirst.rawValue : SessionNaming.Order.dateFirst.rawValue
+                }, set: { controller.preferences.order = $0 })) {
+                    Text(SessionNaming.Order.titleFirst.rawValue).tag(SessionNaming.Order.titleFirst.rawValue)
+                    Text(SessionNaming.Order.dateFirst.rawValue).tag(SessionNaming.Order.dateFirst.rawValue)
+                }.disabled(controller.preferences.appendRecordingDate != true)
                 Toggle("Include source application", isOn: $controller.preferences.includeSource)
                 LabeledContent("Filename preview", value: controller.preferences.naming.filename("Practice session", source: "Discord", date: Date()))
                     .font(.callout)
@@ -50,15 +55,15 @@ struct RecorderSettings: View {
                 }
                 Toggle("Automatically convert after recording", isOn: preference(\.autoConvert, default: true))
                     .disabled(controller.preferences.deliveryFormat == .caf)
-                Toggle("Keep original CAF", isOn: Binding(get: { controller.preferences.keepsOriginal }, set: { keep in
-                    if keep { controller.preferences.keepOriginal = true } else { confirmingDiscard = true }
+                Toggle("Delete original after successful conversion", isOn: Binding(get: { !controller.preferences.keepsOriginal }, set: { delete in
+                    if delete { confirmingDiscard = true } else { controller.preferences.keepOriginal = true }
                 }))
+                .disabled(controller.preferences.deliveryFormat == .caf)
                 .confirmationDialog("Move native recordings to the Trash after delivery?", isPresented: $confirmingDiscard) {
                     Button("Move to Trash After Verified Delivery", role: .destructive) { controller.preferences.keepOriginal = false }
                 } message: {
                     Text("After every delivered sample has been decoded and verified, the native CAF moves to the Trash. Integer formats quantize Float32 audio, so exact floating-point samples are then only in the Trash.")
                 }
-                Toggle("Ask before replacing a recording", isOn: preference(\.askBeforeReplacing, default: true))
                 Toggle("Open the review when recording completes", isOn: preference(\.openReviewAfterRecording, default: false))
                 LabeledContent("Preferred export folder") {
                     Button(controller.preferences.exportDirectory.map { URL(fileURLWithPath: $0).displayLocation } ?? "Recording folder") {
