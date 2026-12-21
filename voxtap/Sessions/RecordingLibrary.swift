@@ -51,6 +51,7 @@ struct LibraryRecording: Identifiable, Sendable {
     var metadata: SessionMetadata?
     let capture: CaptureIndex?
     let audio: URL?
+    var audioIdentity: RecordingIdentity? = nil
     let diagnostics: URL?
     let date: Date
     let bytes: Int64
@@ -66,6 +67,10 @@ struct LibraryRecording: Identifiable, Sendable {
     }
 
     var derivation: AudioDerivation? { metadata?.derivation }
+    var recordingFile: RecordingFile? {
+        guard let audio, let audioIdentity else { return nil }
+        return RecordingFile(url: audio, identity: audioIdentity)
+    }
     var isDerivative: Bool { derivation != nil }
 
     /// The native capture format when known, for example "Float32".
@@ -117,7 +122,16 @@ struct LibraryRecording: Identifiable, Sendable {
         var item = SessionMetadata(sessionID: sessionID ?? UUID(), title: title, source: source, date: date)
         if let audio {
             item.audioFilename = audio.lastPathComponent
-            item.audioIdentity = RecordingIdentity.read(audio)
+            item.audioIdentity = audioIdentity
+        }
+        return item
+    }
+
+    func processingMetadata() -> SessionMetadata {
+        var item = editable()
+        if let audio, let audioIdentity {
+            item.audioFilename = audio.lastPathComponent
+            item.audioIdentity = audioIdentity
         }
         return item
     }
@@ -259,6 +273,7 @@ enum RecordingLibrary {
                                          diagnostics: captures[id]?.1,
                                          date: report?.startedAt ?? details?.createdAt ?? report?.attemptedAt ?? file?.date ?? .distantPast,
                                          bytes: file?.bytes ?? 0, status: state, metadataWarning: problems[id])
+            entry.audioIdentity = file?.identity
             entry.renditions = linkedRenditions
             if let retained = details?.retainedOriginal,
                let name = byIdentity[retained.identity], let original = audio[name],
@@ -283,7 +298,7 @@ enum RecordingLibrary {
         for (name, item) in audio where !linked.contains(name) {
             let identity = item.identity
             let key = "file-\(identity.device)-\(identity.inode)-\(identity.createdSeconds)-\(identity.createdNanos)"
-            entries.append(LibraryRecording(id: key, metadata: nil, capture: nil, audio: item.url,
+            entries.append(LibraryRecording(id: key, metadata: nil, capture: nil, audio: item.url, audioIdentity: identity,
                                             diagnostics: nil, date: item.date, bytes: item.bytes,
                                             status: status(item.url, report: nil, derivation: nil), metadataWarning: nil))
         }

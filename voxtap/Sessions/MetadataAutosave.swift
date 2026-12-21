@@ -10,11 +10,14 @@ final class MetadataAutosave {
     }
 
     enum State: Equatable {
-        case saving, saved, failed(String)
+        case saving, saved, savedWithMarkerConflict, failed(String)
+
+        var isSaved: Bool { self == .saved || self == .savedWithMarkerConflict }
     }
 
     private struct Edit {
         var metadata: SessionMetadata
+        var changes = SessionMetadata.Edits()
         var state: State
     }
 
@@ -31,8 +34,14 @@ final class MetadataAutosave {
     func state(for key: Key) -> State? { edits[key]?.state }
 
     func stage(_ metadata: SessionMetadata, replacing original: SessionMetadata, for key: Key) {
-        guard metadata != (edits[key]?.metadata ?? original) else { return }
-        edits[key] = Edit(metadata: metadata, state: .saving)
+        guard metadata.sessionID == original.sessionID else { return }
+        var edit = edits[key] ?? Edit(metadata: original, state: .saved)
+        let previous = edit.changes
+        edit.changes.stage(metadata, replacing: original)
+        guard edit.changes != previous else { return }
+        edit.changes.apply(to: &edit.metadata)
+        edit.state = .saving
+        edits[key] = edit
         scheduled[key]?.cancel()
         scheduled[key] = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
@@ -43,24 +52,29 @@ final class MetadataAutosave {
     @discardableResult
     func flush(_ key: Key) -> Bool {
         scheduled.removeValue(forKey: key)?.cancel()
-        guard var edit = edits[key], edit.state != .saved else { return true }
+        guard var edit = edits[key], !edit.state.isSaved else { return true }
         do {
-            let item = try SessionFiles.exclusively {
-                // A delivery or recovery may have changed the file association since this edit was staged.
-                let stored = try? SessionFiles.read(SessionMetadata.self,
-                    from: SessionFiles.url(key.directory, edit.metadata.sessionID, ".user.json"))
-                var item = stored?.applyingEdits(edit.metadata) ?? edit.metadata
+            let (item, markersApplied) = try SessionFiles.exclusively {
+                let stored = try SessionFiles.loadIfPresent(edit.metadata.sessionID, in: key.directory)
+                if stored == nil {
+                    if let identity = edit.metadata.audioIdentity,
+                       let file = SessionFiles.child(edit.metadata.audioFilename, of: key.directory) {
+                        try RecordingFile(url: file, identity: identity).check()
+                    }
+                }
+                var item = stored ?? edit.metadata
+                let markersApplied = edit.changes.apply(to: &item)
                 item.updatedAt = Date()
                 try write(item, key.directory)
-                return item
+                return (item, markersApplied)
             }
-            edit = Edit(metadata: item, state: .saved)
+            edit = Edit(metadata: item, state: markersApplied ? .saved : .savedWithMarkerConflict)
             savedRevision += 1
         } catch {
             edit.state = .failed(error.localizedDescription)
         }
         edits[key] = edit
-        return edit.state == .saved
+        return edit.state.isSaved
     }
 
     @discardableResult
@@ -72,14 +86,15 @@ final class MetadataAutosave {
 
     func savedEntries(in directory: URL) -> [(Key, SessionMetadata)] {
         edits.compactMap { key, edit in
-            key.directory == directory && edit.state == .saved ? (key, edit.metadata) : nil
+            key.directory == directory && edit.state.isSaved ? (key, edit.metadata) : nil
         }
     }
 
     /// Adopts metadata written by another component, so later edits start from it.
     func adopt(_ metadata: SessionMetadata, for key: Key) {
         scheduled.removeValue(forKey: key)?.cancel()
-        edits[key] = Edit(metadata: metadata, state: .saved)
+        let state: State = edits[key]?.state == .savedWithMarkerConflict ? .savedWithMarkerConflict : .saved
+        edits[key] = Edit(metadata: metadata, state: state)
         savedRevision += 1
     }
 
@@ -87,11 +102,11 @@ final class MetadataAutosave {
     func discardSuperseded(by stored: [SessionMetadata], in directory: URL) {
         for item in stored {
             let key = Key(directory: directory, recording: item.sessionID.uuidString)
-            if let edit = edits[key], edit.state == .saved, edit.metadata.updatedAt < item.updatedAt { edits.removeValue(forKey: key) }
+            if let edit = edits[key], edit.state.isSaved, edit.metadata.updatedAt < item.updatedAt { edits.removeValue(forKey: key) }
         }
     }
 
     func forgetSaved(_ key: Key) {
-        if edits[key]?.state == .saved { edits.removeValue(forKey: key) }
+        if edits[key]?.state.isSaved == true { edits.removeValue(forKey: key) }
     }
 }

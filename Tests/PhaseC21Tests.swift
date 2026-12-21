@@ -198,6 +198,114 @@ final class RecordingLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testCompletionAndTrimRejectReusedNativePathAfterDeliveryIsMissing() async throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, audio, _) = try c21Session(directory)
+        let manifest = ProcessingVisualTests.manifest(id: source.sessionID, frames: 48_000, audio: audio)
+        let result = SessionResult(manifest: manifest, audioURL: audio, manifestURL: nil, audioIdentity: source.audioIdentity)
+        let controller = AppController(recordingDirectory: directory)
+        controller.receive(.finished(result))
+        XCTAssertEqual(controller.completionFiles.canonical, audio)
+        let pendingTrim = try XCTUnwrap(ProcessingSubject(result: result, directory: directory))
+        controller.deliveryCheckpoint = { if $0 == .committed { throw Interrupted() } }
+        controller.enqueueDelivery(audio, session: source.sessionID, title: source.title, format: .wav, deleteOriginal: true)
+        try await settle(controller)
+        let delivered = try XCTUnwrap(controller.completionFiles.canonical)
+        XCTAssertEqual(delivered.lastPathComponent, "Practice.wav")
+        // The deletion commitment is real. Simulate Trash with a move inside the disposable fixture.
+        try FileManager.default.moveItem(at: audio, to: directory.appendingPathComponent("archived-original"))
+        try FileManager.default.removeItem(at: delivered)
+        let (other, reused, _) = try c21Session(directory, frames: 8_000)
+        XCTAssertEqual(reused, audio)
+        XCTAssertNotEqual(other.audioIdentity, source.audioIdentity)
+
+        controller.refreshCompletionFiles()
+        XCTAssertNil(controller.completionFiles.canonical)
+        XCTAssertNil(controller.completionFiles.final)
+        XCTAssertNil(ProcessingSubject(result: result, directory: directory))
+        controller.playback.load(recording: pendingTrim.file, duration: 1)
+        controller.playback.play()
+        XCTAssertFalse(controller.playback.loading)
+        XCTAssertNotNil(controller.playback.error)
+        let output = directory.appendingPathComponent("Unexpected.wav")
+        XCTAssertThrowsError(try AudioProcessor.process(.init(source: pendingTrim.url, sourceIdentity: pendingTrim.file.identity,
+                                                              format: .wav, destination: output)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    @MainActor
+    func testStaleNotesPreserveRecoveredReplacementTitleAndMarkerTimeline() throws {
+        for stageBeforeRecovery in [false, true] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (source, audio, _) = try c21Session(directory)
+            let autosave = MetadataAutosave()
+            let key = MetadataAutosave.Key(directory: directory, recording: source.sessionID.uuidString)
+            var edited = source
+            edited.notes = "Notes from the old inspector"
+            if stageBeforeRecovery { autosave.stage(edited, replacing: source, for: key) }
+            XCTAssertThrowsError(try Replacement.replace(source: audio, sourceMetadata: source, sourceStatus: "Complete",
+                captureNotes: [], range: 4_800..<43_200, format: .caf, title: "Recovered trim", directory: directory,
+                failAfter: .published, preservingSession: true))
+            let recovered = try XCTUnwrap(RecordingLibrary.scan(directory).first?.metadata)
+            if !stageBeforeRecovery { autosave.stage(edited, replacing: source, for: key) }
+            XCTAssertTrue(autosave.flush(key))
+
+            let stored = try metadata(source.sessionID, directory)
+            XCTAssertEqual(stored.notes, edited.notes)
+            XCTAssertEqual(stored.title, "Recovered trim")
+            XCTAssertEqual(stored.markers, recovered.markers)
+            XCTAssertEqual(stored.markers.map(\.framePosition), [25_200])
+            XCTAssertEqual(stored.audioIdentity, recovered.audioIdentity)
+
+            var staleMarkers = edited
+            staleMarkers.addMarker(frame: 45_000)
+            staleMarkers.favorite = false
+            autosave.stage(staleMarkers, replacing: edited, for: key)
+            XCTAssertTrue(autosave.flush(key))
+            XCTAssertEqual(autosave.state(for: key), .savedWithMarkerConflict)
+            let afterConflict = try metadata(source.sessionID, directory)
+            XCTAssertFalse(afterConflict.favorite)
+            XCTAssertEqual(afterConflict.markers, recovered.markers)
+        }
+    }
+
+    @MainActor
+    func testKeepOriginalDeliveryUsesNativeTimelineAndAcceptsEditsAcrossPromotion() async throws {
+        for promote in [false, true] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (source, audio, _) = try c21Session(directory)
+            let manifest = ProcessingVisualTests.manifest(id: source.sessionID, frames: 48_000, audio: audio)
+            let result = SessionResult(manifest: manifest, audioURL: audio, manifestURL: nil, audioIdentity: source.audioIdentity)
+            let controller = AppController(recordingDirectory: directory)
+            controller.receive(.finished(result))
+            controller.deliveryCheckpoint = { if $0 == .committed && promote { throw Interrupted() } }
+            controller.enqueueDelivery(audio, session: source.sessionID, title: source.title, format: .wav16, deleteOriginal: promote)
+            try await settle(controller)
+            let delivered = try XCTUnwrap(controller.completionFiles.delivered)
+            XCTAssertEqual(controller.completionFiles.final, delivered)
+            XCTAssertEqual(controller.completionFiles.canonical, promote ? delivered : audio)
+            XCTAssertEqual(ProcessingSubject(result: result, directory: directory)?.url, promote ? delivered : audio)
+            if promote {
+                // Simulate completed Trash cleanup while testing edits captured before promotion.
+                try FileManager.default.removeItem(at: audio)
+                try controller.updateSession(source.sessionID, in: directory) { $0.retainedOriginal = nil }
+            }
+            var edited = source
+            edited.addMarker(frame: 9_000)
+            let key = MetadataAutosave.Key(directory: directory, recording: source.sessionID.uuidString)
+            controller.metadata.stage(edited, replacing: source, for: key)
+            XCTAssertTrue(controller.metadata.flush(key))
+            XCTAssertEqual(controller.metadata.state(for: key), .saved)
+            let markers = try metadata(source.sessionID, directory).markers
+            XCTAssertEqual(markers.map(\.id), edited.markers.map(\.id))
+            XCTAssertEqual(markers.map(\.framePosition), edited.markers.map(\.framePosition))
+        }
+    }
+
+    @MainActor
     func testConcurrentScansDuringDeliveryNeverShowADuplicateOrWarning() async throws {
         let directory = try c2Fixture()
         defer { try? FileManager.default.removeItem(at: directory) }

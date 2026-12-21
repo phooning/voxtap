@@ -141,9 +141,18 @@ final class SessionProductTests: XCTestCase {
         XCTAssertThrowsError(try SessionFiles.move(previous, directory: directory, metadata: item,
             naming: SessionNaming(order: .titleOnly), fileExtension: ".caf") { throw CaptureError("Break before metadata commit.") })
         XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        // Another annotation save lands after the file move but before rename recovery.
+        var stored = item
+        stored.title = "Previous title"
+        stored.audioFilename = previous.lastPathComponent
+        let pending = try SessionFiles.read(SessionFiles.RenameJournal.self, from: journal)
+        stored.audioIdentity = pending.next.audioIdentity
+        stored.notes = "Saved during recovery"
+        try SessionFiles.save(stored, in: directory)
         let post = try XCTUnwrap(RecordingLibrary.scan(directory).first)
         XCTAssertEqual(post.sessionID, id)
-        XCTAssertEqual(post.metadata?.notes, item.notes)
+        XCTAssertEqual(post.metadata?.title, item.title)
+        XCTAssertEqual(post.metadata?.notes, stored.notes)
         let recovered = try XCTUnwrap(post.metadata?.markers.first)
         let originalMarker = try XCTUnwrap(item.markers.first)
         XCTAssertEqual(recovered.id, originalMarker.id)
@@ -165,7 +174,7 @@ final class SessionProductTests: XCTestCase {
         XCTAssertEqual(rescanned.audio?.resolvingSymlinksInPath(), external.resolvingSymlinksInPath())
         XCTAssertEqual(rescanned.sessionID, id)
         XCTAssertTrue(rescanned.matches("discord opening") == false)
-        XCTAssertTrue(rescanned.matches("discord technical"))
+        XCTAssertTrue(rescanned.matches("discord recovery"))
     }
 
     func testTitleEditedDuringRecordingAndMarkerChangesPersist() throws {
@@ -182,7 +191,7 @@ final class SessionProductTests: XCTestCase {
         }
         let published = try draft.publish(staged, started: Date(), fileExtension: ".caf")
         XCTAssertEqual(published.lastPathComponent, "Đức Köln.caf")
-        XCTAssertNil(draft.complete(audio: published))
+        XCTAssertNil(draft.complete(audio: published, identity: RecordingIdentity.read(published)))
         let metadata = SessionFiles.url(directory, draft.id, ".user.json")
         var value = try SessionFiles.read(SessionMetadata.self, from: metadata)
         XCTAssertEqual(value.title, "Đức / Köln")
@@ -331,10 +340,11 @@ final class ProductPCMTests: XCTestCase {
         let before = try Data(contentsOf: source)
         XCTAssertThrowsError(try AudioExporter.export(source, to: output, format: .wav, range: 0..<3))
         let task = Task.detached {
-            withUnsafeCurrentTask { $0?.cancel() }
-            try AudioExporter.export(source, to: output, format: .wav)
+            try AudioProcessor.process(AudioProcessingRequest(source: source, format: .wav, destination: output)) { stage, fraction in
+                if stage == .converting && fraction == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
         }
-        do { try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        do { _ = try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["source.caf"])
         XCTAssertEqual(try Data(contentsOf: source), before)
     }

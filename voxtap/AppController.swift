@@ -101,10 +101,12 @@ final class AppController: NSObject {
     private var activeDelivery: DeliveryConfiguration?
 
     struct CompletionFiles: Equatable {
-        var canonical: URL?
-        var delivered: URL?
+        var source: RecordingFile?
+        var delivery: RecordingFile?
         var duration: Double?
         var bytes: Int64?
+        var canonical: URL? { source?.url }
+        var delivered: URL? { delivery?.url }
         /// What the user receives: the delivery when there is one, otherwise the primary file.
         var final: URL? { delivered ?? canonical }
     }
@@ -120,26 +122,27 @@ final class AppController: NSObject {
         let flacLevel: Int
     }
 
-    func refreshCompletionFiles() {
+    static func completionFiles(for result: SessionResult) -> CompletionFiles {
         var files = CompletionFiles()
-        if let result, let native = result.audioURL {
+        if let native = result.audioURL {
             let directory = native.deletingLastPathComponent()
             files.duration = result.manifest.duration
-            let item = try? SessionFiles.read(SessionMetadata.self, from: SessionFiles.url(directory, result.manifest.id, ".user.json"))
-            if let item, let url = SessionFiles.child(item.audioFilename, of: directory),
-               let identity = item.audioIdentity, RecordingIdentity.read(url) == identity {
-                files.canonical = url
-                if let derivation = item.derivation, derivation.sourceSampleRate > 0 {
-                    files.duration = Double(derivation.outputFrameCount) / derivation.sourceSampleRate
-                }
-            } else if RecordingIdentity.read(native) != nil { files.canonical = native }
-            files.delivered = item?.renditions?.last { $0.role == .delivery }.flatMap { delivery in
-                SessionFiles.child(delivery.filename, of: directory).flatMap {
-                    delivery.identity != nil && RecordingIdentity.read($0) == delivery.identity ? $0 : nil
-                }
+            let item = result.storedMetadata(in: directory)
+            files.source = result.canonicalFile(in: directory, metadata: item)
+            if let derivation = item?.derivation, derivation.sourceSampleRate > 0 {
+                files.duration = Double(derivation.outputFrameCount) / derivation.sourceSampleRate
+            }
+            if let delivery = item?.renditions?.last(where: { $0.role == .delivery }),
+               let url = SessionFiles.child(delivery.filename, of: directory), let identity = delivery.identity {
+                files.delivery = RecordingFile(url: url, identity: identity).available
             }
             files.bytes = files.final.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }.map(Int64.init)
         }
+        return files
+    }
+
+    func refreshCompletionFiles() {
+        let files = result.map(Self.completionFiles(for:)) ?? CompletionFiles()
         if completionFiles != files { completionFiles = files }
     }
     /// Incremented when processing changes files in the library folder.
@@ -338,15 +341,17 @@ final class AppController: NSObject {
     /// Queues post-recording delivery of a finalized, verified native recording. The native file stays
     /// authoritative: a failed or cancelled conversion leaves it untouched.
     func enqueueDelivery(_ audio: URL, session: UUID, title: String, format requestedFormat: AudioOutputFormat? = nil,
-                         deleteOriginal: Bool? = nil, flacLevel: Int? = nil) {
+                         deleteOriginal: Bool? = nil, flacLevel: Int? = nil, sourceIdentity: RecordingIdentity? = nil) {
         let format = requestedFormat ?? preferences.deliveryFormat
-        guard format != .caf, let identity = RecordingIdentity.read(audio) else { return }
         let directory = audio.deletingLastPathComponent()
+        guard format != .caf, let identity = sourceIdentity ?? (try? SessionFiles.load(session, in: directory))?.audioIdentity,
+              RecordingIdentity.read(audio) == identity else { return }
         let destination = Self.availableName(stem: Self.stem(audio), extension: format.suffix, in: directory)
         let intent = DeliveryPublication.Intent(session: session, source: audio, sourceIdentity: identity,
                                                 destination: destination, deleteOriginal: deleteOriginal ?? !preferences.keepsOriginal,
                                                 checkpoint: deliveryCheckpoint)
-        let request = AudioProcessingRequest(source: audio, sourceSessionID: session, format: format, destination: destination,
+        let request = AudioProcessingRequest(source: audio, sourceSessionID: session, sourceIdentity: identity,
+                                             format: format, destination: destination,
                                              flacCompressionLevel: format.container == .flac ? (flacLevel ?? preferences.flacCompressionLevel) : nil)
         deliveryJob = processing.enqueue(request, title: title, kind: .delivery, completion: { [weak self] _, outcome in
             defer { ProcessingStaging.release(intent.journalURL) }
@@ -387,10 +392,13 @@ final class AppController: NSObject {
 
     /// Adds a verified, non-destructive alternative rendition to its session.
     func recordRendition(_ result: AudioProcessingResult, at url: URL, role: AudioRendition.Role, session: UUID,
-                         directory: URL) {
+                         directory: URL, sourceIdentity: RecordingIdentity) {
         defer { libraryRevision += 1 }
         do {
             try updateSession(session, in: directory) { item in
+                guard item.audioIdentity == sourceIdentity, RecordingIdentity.read(url) == result.outputIdentity else {
+                    throw CaptureError("The recording changed before its converted file could be linked.")
+                }
                 var renditions = item.renditions ?? []
                 renditions.append(AudioRendition(role: role, url: url, result: result))
                 item.renditions = renditions
@@ -403,25 +411,16 @@ final class AppController: NSObject {
     /// Read-modify-write of a session's editable metadata that keeps pending inspector edits.
     func updateSession(_ id: UUID, in directory: URL, _ edit: (inout SessionMetadata) throws -> Void) throws {
         let key = MetadataAutosave.Key(directory: directory, recording: id.uuidString)
-        // After a successful flush the file already holds every edit; overlay only what could not be saved.
-        let pending = metadata.flush(key) ? nil : metadata.value(for: key)
+        // A transaction can commit independently of a failed autosave. Keep the staged edits for retry.
+        let saved = metadata.flush(key)
         let item = try SessionFiles.exclusively {
-            // The file on disk owns associations: library recovery may have changed it after the last autosave.
-            let url = SessionFiles.url(directory, id, ".user.json")
-            var item: SessionMetadata
-            do {
-                let stored = try SessionFiles.read(SessionMetadata.self, from: url)
-                item = pending.map(stored.applyingEdits) ?? stored
-            } catch {
-                guard let pending else { throw error }
-                item = pending
-            }
+            var item = try SessionFiles.load(id, in: directory)
             try edit(&item)
             item.updatedAt = Date()
             try SessionFiles.save(item, in: directory)
             return item
         }
-        metadata.adopt(item, for: key)
+        if saved { metadata.adopt(item, for: key) }
     }
 
     /// Calls back once no automatic delivery is unfinished, so quitting does not abandon the requested format.
@@ -518,7 +517,7 @@ final class AppController: NSObject {
         }
     }
 
-    private func receive(_ event: CaptureEngine.Event) {
+    func receive(_ event: CaptureEngine.Event) {
         switch event {
         case .started: state.apply(.started)
         case .live(let snapshot):
@@ -540,12 +539,12 @@ final class AppController: NSObject {
             let configuration = activeDelivery
             activeDelivery = nil
             deleteOriginalOverride = nil
-            if let audio = result.audioURL, configuration?.automatic == true,
+            if let audio = result.audioURL, let identity = result.audioIdentity, configuration?.automatic == true,
                result.manifest.finishedNormally, result.manifest.containerFinalized {
                 enqueueDelivery(audio, session: result.manifest.id, title: activeTitleForResult(result),
                                 format: configuration?.format,
                                 deleteOriginal: result.manifest.status == .complete && configuration?.deleteOriginal == true,
-                                flacLevel: configuration?.flacLevel)
+                                flacLevel: configuration?.flacLevel, sourceIdentity: identity)
             }
             onSettled?()
             onSettled = nil

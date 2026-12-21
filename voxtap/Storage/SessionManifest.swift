@@ -220,7 +220,31 @@ struct SessionResult: Sendable {
     let manifest: SessionManifest
     let audioURL: URL?
     let manifestURL: URL?
-    var annotationsError: String? = nil
+    let audioIdentity: RecordingIdentity?
+    let annotationsError: String?
+
+    init(manifest: SessionManifest, audioURL: URL?, manifestURL: URL?,
+         audioIdentity: RecordingIdentity? = nil, annotationsError: String? = nil) {
+        self.manifest = manifest
+        self.audioURL = audioURL
+        self.manifestURL = manifestURL
+        self.audioIdentity = audioIdentity
+        self.annotationsError = annotationsError
+    }
+
+    func storedMetadata(in directory: URL) -> SessionMetadata? {
+        try? SessionFiles.load(manifest.id, in: directory)
+    }
+
+    /// Once a canonical file has been committed, that association is authoritative.
+    func canonicalFile(in directory: URL, metadata: SessionMetadata?) -> RecordingFile? {
+        if let identity = metadata?.audioIdentity {
+            guard let url = SessionFiles.child(metadata?.audioFilename, of: directory) else { return nil }
+            return RecordingFile(url: url, identity: identity).available
+        }
+        guard let audioURL, let audioIdentity else { return nil }
+        return RecordingFile(url: audioURL, identity: audioIdentity).available
+    }
 }
 
 struct LiveCapture: Sendable {

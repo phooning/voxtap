@@ -85,12 +85,14 @@ enum Replacement {
             }
         }
         var outcome: (URL, SessionMetadata)?
-        let request = AudioProcessingRequest(source: audio, sourceSessionID: sourceMetadata.sessionID, frameRange: range,
+        let request = AudioProcessingRequest(source: audio, sourceSessionID: sourceMetadata.sessionID,
+                                             sourceIdentity: sourceMetadata.audioIdentity ?? sourceIdentity, frameRange: range,
                                              format: format,
                                              destination: directory.appendingPathComponent(".voxtap-pending-\(id.uuidString).\(format.suffix)"),
                                              flacCompressionLevel: flacLevel)
         _ = try AudioProcessor.process(request, options: ProcessingOptions(), progress: progress) { staging, temporary, result in
-            guard let stagedIdentity = RecordingIdentity.read(temporary) else { throw CaptureError("The staged derivative disappeared.") }
+            try RecordingFile(url: audio, identity: sourceIdentity).check()
+            let stagedIdentity = result.outputIdentity
             var derivative = Derivation.metadata(source: sourceMetadata, sourceStatus: sourceStatus, captureNotes: captureNotes,
                                                  result: result, sourceFilename: audio.lastPathComponent, title: title,
                                                  id: preservingSession ? sourceMetadata.sessionID : id)
@@ -218,6 +220,11 @@ enum Replacement {
               RecordingIdentity.read(output) == journal.stagedIdentity else {
             throw CaptureError("The published replacement no longer matches its journal.")
         }
+        var current = try SessionFiles.load(previous.sessionID, in: directory)
+        let committed = current.audioIdentity == journal.stagedIdentity
+        guard committed || (current.audioIdentity == journal.sourceAudioIdentity && current.audioFilename == journal.sourceAudio) else {
+            throw CaptureError("The recording changed while a replacement was pending.")
+        }
         let archive = directory.appendingPathComponent(journal.archive, isDirectory: true)
         try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
         let archivedMetadata = SessionFiles.url(archive, previous.sessionID, ".user.json")
@@ -226,23 +233,21 @@ enum Replacement {
             guard archived.sessionID == previous.sessionID, archived.audioIdentity == previous.audioIdentity else {
                 throw CaptureError("The replacement archive contains unrelated metadata.")
             }
-        } else { try SessionFiles.save(previous, in: archive) }
+        } else { try SessionFiles.save(committed ? previous : current, in: archive) }
         let manifest = SessionFiles.url(directory, previous.sessionID, ".json")
         let archivedManifest = SessionFiles.url(archive, previous.sessionID, ".json")
         if FileManager.default.fileExists(atPath: manifest.path), !FileManager.default.fileExists(atPath: archivedManifest.path) {
             try FileManager.default.copyItem(at: manifest, to: archivedManifest)
         }
-        var current = try SessionFiles.read(SessionMetadata.self, from: SessionFiles.url(directory, previous.sessionID, ".user.json"))
-        if current.audioIdentity != journal.stagedIdentity {
-            guard current.audioIdentity == journal.sourceAudioIdentity,
-                  current.audioFilename == journal.sourceAudio else {
-                throw CaptureError("The recording changed while a replacement was pending.")
-            }
+        if !committed {
             // Keep annotations saved while the replacement was processing. The title is the one just chosen.
             var next = journal.derivative
             next.notes = current.notes
             next.tags = current.tags
             next.favorite = current.favorite
+            if let derivation = next.derivation {
+                next.markers = Derivation.rebase(current.markers, into: derivation.sourceFrameRange, sessionID: current.sessionID)
+            }
             next.updatedAt = Date()
             try SessionFiles.save(next, in: directory)
             current = next

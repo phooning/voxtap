@@ -5,7 +5,7 @@ extension AudioRendition {
         id = UUID()
         self.role = role
         filename = url.lastPathComponent
-        identity = RecordingIdentity.read(url)
+        identity = result.outputIdentity
         format = result.format
         createdAt = Date()
         frames = result.outputFrames
@@ -94,7 +94,8 @@ enum Derivation {
         let probe = candidate(title, number: 1, id: id, extension: format.suffix, in: directory)
         var published: URL?
         var saved: SessionMetadata?
-        let request = AudioProcessingRequest(source: source, sourceSessionID: sourceMetadata.sessionID, frameRange: range,
+        let request = AudioProcessingRequest(source: source, sourceSessionID: sourceMetadata.sessionID,
+                                             sourceIdentity: sourceMetadata.audioIdentity, frameRange: range,
                                              format: format, destination: probe.deletingLastPathComponent()
                                                 .appendingPathComponent(".voxtap-pending-\(id.uuidString).\(format.suffix)"),
                                              flacCompressionLevel: flacLevel)
@@ -104,7 +105,7 @@ enum Derivation {
             var item = metadata(source: sourceMetadata, sourceStatus: sourceStatus, captureNotes: captureNotes,
                                 result: result, sourceFilename: source.lastPathComponent, title: title, id: id)
             item.audioFilename = output.lastPathComponent
-            item.audioIdentity = RecordingIdentity.read(output)
+            item.audioIdentity = result.outputIdentity
             published = output
             try SessionFiles.save(item, in: directory)
             saved = item
@@ -149,7 +150,7 @@ enum DeliveryPublication {
               result.verification.frames == result.outputFrames,
               result.sourceRange == 0..<result.sourceFrames, result.sourceFrames == result.outputFrames,
               RecordingIdentity.read(intent.source) == intent.sourceIdentity,
-              let identity = RecordingIdentity.read(temporary) else {
+              RecordingIdentity.read(temporary) == result.outputIdentity else {
             throw CaptureError("Cannot publish a delivery without verified output and an unchanged source.")
         }
         try intent.checkpoint(.verified)
@@ -163,7 +164,7 @@ enum DeliveryPublication {
             rendition.filename = intent.destination.lastPathComponent
             let journal = Journal(session: intent.session, source: intent.source.lastPathComponent,
                                   sourceIdentity: intent.sourceIdentity, destination: intent.destination.lastPathComponent,
-                                  destinationIdentity: identity, rendition: rendition, deleteOriginal: intent.deleteOriginal)
+                                  destinationIdentity: result.outputIdentity, rendition: rendition, deleteOriginal: intent.deleteOriginal)
             try SessionFiles.write(journal, to: intent.journalURL)
             journaled = true
             try intent.checkpoint(.journaled)
@@ -210,6 +211,7 @@ enum DeliveryPublication {
         }
         item.renditions = renditions
         if promote && !canonicalAlreadyDelivered {
+            item.timelineIdentity = item.timelineIdentity ?? journal.sourceIdentity
             item.retainedOriginal = .init(filename: journal.source, identity: journal.sourceIdentity)
             item.audioFilename = journal.destination
             item.audioIdentity = journal.destinationIdentity

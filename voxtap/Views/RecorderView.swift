@@ -298,10 +298,14 @@ private struct RecorderPanel: View {
         let manifest = result.manifest
         return GroupBox(manifest.outcomeLabel) {
             VStack(alignment: .leading, spacing: 8) {
-                if let filename = controller.completionFiles.final?.lastPathComponent ?? manifest.outputFilename {
+                if let filename = controller.completionFiles.final?.lastPathComponent {
                     Text(filename).fontWeight(.medium).textSelection(.enabled)
+                } else if result.audioURL != nil {
+                    Text("Recording file unavailable").foregroundStyle(.secondary)
+                }
+                if result.audioURL != nil {
                     LabeledContent("Recorded duration", value: clockLabel(controller.completionFiles.duration ?? manifest.duration, fractional: true))
-                    if let bytes = controller.completionFiles.bytes ?? manifest.outputBytes {
+                    if let bytes = controller.completionFiles.bytes {
                         LabeledContent("File size", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                     }
                     if let format = manifest.format { LabeledContent("Captured as", value: "CAF · \(format.summary)") }
@@ -514,24 +518,28 @@ struct CompletionReview: View {
             WaveformView(data: waveform, playhead: waveform.map { UInt64(max(0, (playback.position * $0.rate).rounded())) },
                          markers: [], seek: { frame in if let rate = waveform?.rate { playback.seek(Double(frame) / rate) } })
                 .frame(height: 74)
-                .overlay { if waveform == nil { ProgressView().controlSize(.small) } }
+                .overlay { if waveform == nil && files.source != nil { ProgressView().controlSize(.small) } }
             HStack {
                 Button { playback.toggle() } label: {
                     Label(playback.playing ? "Pause" : "Play", systemImage: playback.playing ? "pause.fill" : "play.fill")
-                }
+                }.disabled(files.source == nil)
                 Button { open(trim: true) } label: { Label("Trim…", systemImage: "scissors") }
-                    .disabled(controller.deliveryState?.isFinished == false)
+                    .disabled(files.source == nil || controller.deliveryState?.isFinished == false)
                 Button { open(trim: false) } label: { Label("Convert…", systemImage: "arrow.triangle.2.circlepath") }
-                    .disabled(controller.deliveryState?.isFinished == false)
-                if let url = controller.completionFiles.final ?? currentURL {
-                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    .disabled(files.source == nil || controller.deliveryState?.isFinished == false)
+                if files.final != nil {
+                    Button("Reveal in Finder") {
+                        let updated = AppController.completionFiles(for: result)
+                        if let url = updated.final { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    }
                 }
                 Button("Review in Library", action: review)
                 Spacer()
                 Button("Done") { playback.close(); controller.clear() }
             }
             .controlSize(.small)
-            .disabled(controller.phase.isBusy || controller.fileWorkBusy || currentURL == nil)
+            .disabled(controller.phase.isBusy || controller.fileWorkBusy)
+            if let error = playback.error { Text(error).font(.callout).foregroundStyle(.secondary) }
             if let state = controller.deliveryState {
                 HStack(alignment: .top) {
                     ProcessingStateRow(state: state, format: controller.processing.jobs.first { $0.id == controller.deliveryJob }?.request.format
@@ -544,12 +552,18 @@ struct CompletionReview: View {
                 .font(.callout)
             }
         }
-        .task(id: currentURL) {
-            guard let url = currentURL else { return }
+        .task(id: files.source) {
             waveform = nil
-            playback.load(url, duration: controller.completionFiles.duration ?? result.manifest.duration)
+            let source = files.source
+            playback.load(recording: source, duration: files.duration)
+            guard let source else { return }
             let session = result.manifest.id
-            let loaded = try? await reviewWork { try WaveformAnalyzer.load(url, sessionID: session) }
+            let loaded = try? await reviewWork {
+                try source.check()
+                let waveform = try WaveformAnalyzer.load(source.url, sessionID: session)
+                try source.check()
+                return waveform
+            }
             if !Task.isCancelled { waveform = loaded }
         }
         .sheet(item: $trimSubject) { subject in
@@ -566,14 +580,17 @@ struct CompletionReview: View {
         }
     }
 
-    /// The published native file, unless a verified delivery already replaced it.
-    private var currentURL: URL? {
-        controller.result?.manifest.id == result.manifest.id ? controller.completionFiles.canonical : result.audioURL
+    private var files: AppController.CompletionFiles {
+        controller.result?.manifest.id == result.manifest.id
+            ? controller.completionFiles : AppController.completionFiles(for: result)
     }
 
     private func open(trim: Bool) {
         playback.pause()
-        let subject = ProcessingSubject(result: result, directory: result.audioURL?.deletingLastPathComponent() ?? controller.directory)
+        guard let subject = ProcessingSubject(result: result, directory: result.audioURL?.deletingLastPathComponent() ?? controller.directory) else {
+            controller.refreshCompletionFiles()
+            return
+        }
         if trim { trimSubject = subject } else { convertSubject = subject }
     }
 }

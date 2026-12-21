@@ -247,7 +247,7 @@ struct RecordingLibraryView: View {
                             if entry.audio != nil {
                                 Button("Play") {
                                     selected = entry.id
-                                    controller.playback.load(entry.audio, duration: entry.duration)
+                                    controller.playback.load(recording: entry.recordingFile, duration: entry.duration)
                                     controller.playback.play()
                                 }.disabled(busy)
                                 Button("Trim…") { trimSubject = subject(entry) }.disabled(busy)
@@ -315,10 +315,15 @@ struct RecordingLibraryView: View {
         var metadata = controller.metadata.value(for: metadataKey(entry)) ??
             entries.first(where: { $0.id == entry.id })?.editable() ?? entry.editable()
         metadata.title = newTitle
-        guard let audio = entry.audio, entry.status != .interrupted else {
+        guard let file = entry.recordingFile, entry.status != .interrupted else {
             save(metadata, for: entry)
             return
         }
+        guard metadata.audioIdentity == nil || metadata.audioIdentity == file.identity else {
+            self.error = "The recording changed before it could be renamed. Refresh the library and try again."
+            return
+        }
+        metadata.audioIdentity = file.identity
         controller.playback.close()
         let directory = controller.directory
         let naming = controller.preferences.naming
@@ -330,7 +335,7 @@ struct RecordingLibraryView: View {
             defer { controller.fileWorkBusy = false }
             do {
                 _ = try await reviewWork {
-                    try SessionFiles.move(audio, directory: directory, metadata: item, naming: naming, fileExtension: suffix)
+                    try SessionFiles.move(file.url, directory: directory, metadata: item, naming: naming, fileExtension: suffix)
                 }
                 controller.metadata.forgetSaved(metadataKey(entry))
                 selected = item.sessionID.uuidString
@@ -346,7 +351,7 @@ struct RecordingLibraryView: View {
         return (incomplete ? ".incomplete." : ".") + ext
     }
 
-    private func subject(_ entry: LibraryRecording) -> ProcessingSubject {
+    private func subject(_ entry: LibraryRecording) -> ProcessingSubject? {
         controller.metadata.flush(metadataKey(entry))
         controller.playback.pause()
         return ProcessingSubject(entry: entry, controller: controller)
@@ -358,7 +363,8 @@ struct RecordingLibraryView: View {
 
     private func save(_ metadata: SessionMetadata, for entry: LibraryRecording) {
         guard !controller.fileWorkBusy else { return }
-        controller.metadata.stage(metadata, replacing: entry.editable(), for: metadataKey(entry))
+        let key = metadataKey(entry)
+        controller.metadata.stage(metadata, replacing: controller.metadata.value(for: key) ?? entry.editable(), for: key)
     }
 
     private func receiveSavedMetadata() {

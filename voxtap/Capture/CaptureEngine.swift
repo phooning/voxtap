@@ -426,6 +426,7 @@ final class CaptureEngine: @unchecked Sendable {
             }
         }
 
+        let audioIdentity = audioURL.flatMap(RecordingIdentity.read)
         let retainedAudio = audioURL != nil && (verification?.storedFrames ?? writerStats.framesWritten) > 0
         let recordedFrames = verification?.storedFrames ?? writerStats.framesWritten
         let format = recording.format
@@ -465,9 +466,9 @@ final class CaptureEngine: @unchecked Sendable {
             restartRequired = recording.restartRequired
             request = nil
         }
-        let annotationsError = recording.draft?.complete(audio: audioURL)
+        let annotationsError = recording.draft?.complete(audio: audioURL, identity: audioIdentity)
         emit(.finished(SessionResult(manifest: manifest, audioURL: audioURL, manifestURL: savedManifest,
-                                     annotationsError: annotationsError)), to: recording)
+                                     audioIdentity: audioIdentity, annotationsError: annotationsError)), to: recording)
     }
 
     private static func seconds(_ duration: Duration) -> Double {

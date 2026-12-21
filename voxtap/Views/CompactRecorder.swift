@@ -18,7 +18,7 @@ struct CompactRecorder: View {
             if controller.phase.isBusy {
                 TextField("Session title", text: $controller.sessionName, prompt: Text("Optional"))
                     .disabled(controller.phase == .finalizing)
-            } else if let filename = controller.completionFiles.final?.lastPathComponent ?? controller.result?.manifest.outputFilename {
+            } else if let filename = controller.completionFiles.final?.lastPathComponent {
                 Text(filename).font(.callout).lineLimit(1).truncationMode(.middle).help(filename)
             }
             RecorderTimer(elapsed: controller.menuElapsed, active: controller.phase.isBusy,

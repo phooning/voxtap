@@ -1,4 +1,54 @@
-# VoxTap — Phase C.2.1: Recording lifecycle and file management
+# VoxTap — Recording lifecycle and file management
+
+## Phase C.2.2 independent review remediation
+
+Tested on 21 December 2026 with macOS 27.3 and Xcode 27.3. The reviewed revision was `8cc877a24a7425e52538c258919100856c6cac09`. Both P1 cases reproduced on that revision and pass after remediation. Release qualification remains open because the full suites and recovery matrix encountered environment failures and the live checks did not complete. [Independent review](https://github.com/phooning/voxtap/pull/1#pullrequestreview-6446813362)
+
+### Identity and metadata
+
+- Completion uses the verified delivery for the displayed filename, size and Reveal in Finder. Playback, waveform analysis, Trim and Convert use the canonical file. When the CAF is retained, it stays canonical so reviewing and processing can use its native samples. A committed delete-original delivery promotes the verified output. A missing canonical file disables playback and processing for that completion. The library can rediscover moved files within the same folder using their identities.
+- Completion holds the identity captured at finalization. Playback rechecks it before opening and processing jobs carry the expected identity into the worker. Alternative renditions link only when the source is still canonical and the published file matches the staged output that was verified.
+- Autosave records changes to individual editable fields and applies them to the latest session metadata. A pending notes edit leaves the replacement title, marker IDs, rebased positions and transaction fields intact. Marker changes from an earlier trim timeline are discarded with an inspector message while other fields are saved. Delivery promotion keeps the timeline, so pre-promotion marker edits still apply.
+- Trim recovery rebases markers from the latest metadata saved on the old timeline. Rename recovery preserves annotations written after its journal was created. Identity checks detect ordinary moves and path reuse. They do not detect in-place edits or guarantee an atomic open against arbitrary concurrent external file swaps. Legacy library entries without a persisted identity still use the library's filename association when scanned, then carry the observed file identity into playback and processing.
+
+### Qualification results
+
+| Check | Result |
+| --- | --- |
+| P1 regression on reviewed Debug build | Both failed as expected. Completion and Trim selected a different CAF under the old pathname. A notes-only save after trim recovery restored four old marker positions and the old title. |
+| P1 regressions on corrected Debug and Release builds | Both passed. Playback and processing also rejected a previously resolved file after its path was reused. The surviving marker retained its ID and moved from frame 30,000 to 25,200. Stale marker changes were rejected while the favorite edit saved. |
+| Adjacent regressions | Keep-original and promoted delivery source selection, same-timeline marker edits, rename recovery, exact PCM and marker-preserving replacement passed in both configurations. |
+| Full Debug suite | 98 tests, 78 passed, 16 failed, 4 skipped. |
+| Full optimized Release suite | 98 tests, 78 passed, 16 failed, 4 skipped. |
+| Reviewed Debug comparison in the same environment, including the two P1 regressions | 97 tests, 74 passed, 19 failed, 4 skipped. Every failing test case in the corrected builds also failed in this comparison. |
+| SIGKILL recovery on the case-insensitive system APFS volume | 27 of 30 passed. macOS denied Trash access in three delete-original cases at or after the original should have been moved. The matrix verified exact samples, annotations, marker IDs, original-file recovery and idempotence in the passing cases. |
+| Case-sensitive APFS and dedicated case-insensitive APFS images | Both image setups failed with `Device not configured`. The system-volume run is the only repeated matrix. |
+| Recording interruption | Automated sleep, device invalidation and route-change tests passed, including captured-frame preservation. Live interruption remains unverified. |
+| Conversion cancellation and quit | A native WAV test cancelled after the staged write and before verification. It preserved the source bytes and left no staged or published output. The matrix exercised process death during conversion. The GUI cancel and quit choices remain unverified. |
+| Live Discord capture, audible playback and 30-minute live recording | Unverified. The terminal exposed no Core Audio output. The synthetic live soak stopped before capture, and the disposable app launch did not complete. |
+
+The configured Mac Development signing identity was unavailable here. Both configurations built with command-line ad hoc signing in disposable directories. The normal hosted test runner could not reach `testmanagerd`. Debug ran via the standalone XCTest runner. Release used the same optimized Xcode objects relinked into a disposable test library for the standalone runner. The project signing configuration stayed intact. Four opt-in screenshot, GUI profiling and throughput tests skipped in each full-suite run.
+
+The 16 common failing test cases are listed below. The logs showed unavailable FLAC or ALAC encoding and denied Trash access, with downstream failures after the expected output was absent.
+
+| Suite | Failing test cases |
+| --- | --- |
+| `AudioProcessingTests` | `testFLACCapabilityProbeEncodesAndDecodesRealStreams`, `testFLACShortStreamsCompressionLevelsAndRejectedOptions`, `testFailuresCancellationAndCollisionsPreserveSourceAndLeaveNoPartialOutput`, `testFloatQuantizationToWAVAndFLACMatchesReferenceAndCountsWarnings`, `testIndependentReferenceDecoderAcceptsNativeFLAC`, `testIntegerSourcesPreserveValuesAcrossFLACWAVAndALAC`, `testTrimRangesAreFrameExactForEveryBoundaryAndChannelOrder` |
+| `DerivativeLibraryTests` | `testDeliveryRecordsRenditionAndFailureKeepsNativeRecording`, `testLibraryGroupsRenditionsAndRecognizesLegacyAndMissingFiles`, `testQueueRunsSequentiallyDefersDuringRecordingAndIsolatesFailures`, `testRecordingStartDefersRunningConversionAndRestartsItAfterwards`, `testSaveAsNewCreatesIndependentVerifiedDerivativeAndKeepsSourceUnchanged` |
+| `ProductPCMTests` | `test24BitExportClipsAndRoundsAndALACDecodesIdenticalIntegerPCM` |
+| `RecordingLifecycleTests` | `testDeliveryInEveryFormatAndRetentionModeHasOneCorrectEntry`, `testFailureAtEveryDeliveryBoundaryRecoversIdempotently`, `testRecordingStartAroundPublicationDeliversExactlyOnce` |
+
+### Offline performance comparison
+
+Four interleaved optimized runs per revision processed a generated 30-minute stereo 48 kHz, 16-bit CAF with 86,400,000 frames. Both builds decoded the WAV and verified every output sample. Times are medians with ranges in brackets. This workload covers reading and processing a file of that length. The live capture CPU, memory and finalization baseline below remains unverified for this revision, as does compressed-codec throughput.
+
+| Phase | Reviewed head | Corrected build |
+| --- | ---: | ---: |
+| Waveform, seconds | 0.434 [0.415–0.474] | 0.417 [0.405–0.453] |
+| Native WAV export and verification, seconds | 0.423 [0.326–0.550] | 0.399 [0.396–0.465] |
+| Footprint after WAV verification, MiB | 3.594 [3.563–3.672] | 3.438 [3.391–3.501] |
+
+## Phase C.2.1 historical qualification
 
 Qualified on 16 December 2026 on an Apple M5 with 16 GB, macOS 27.2 and Xcode 27.2, against baseline `f1066b8`. The work is on branch `phase-c2-1-recording-lifecycle`.
 
@@ -11,7 +61,7 @@ Evidence labels used below:
 
 ## Result
 
-No known defect blocks this phase. Every recording of the generated signal matched it sample for sample. Every simulated crash recovered without losing or overwriting a recording. CPU, memory and conversion speed match the baseline within run-to-run variation. The unverified items under [Before release](#before-release) remain.
+Every tested recording of the generated signal matched it sample for sample. Every simulated crash in this pass recovered without losing or overwriting a recording. CPU, memory and conversion speed matched the baseline within run-to-run variation. The independent review subsequently identified the two regressions reproduced in Phase C.2.2. The unverified items under [Before release](#before-release) remain.
 
 | Check | Result |
 | --- | --- |
@@ -47,7 +97,7 @@ A recording that ended normally and has a verified file, but has capture errors 
 - A title you type is used as the file name, without a date. Untitled recordings keep a timestamp. A date can be turned on in Settings.
 - A typed audio extension is replaced by the real one. A number is added only when an unrelated file already has the name.
 - The output format and "Delete original" choices can be changed for one recording. The delete choice resets afterwards.
-- Completion, playback, Trim and Reveal in Finder use the delivered file.
+- Completion and Reveal in Finder prefer the verified delivery. Playback, Trim and Convert use the canonical file, as described in Phase C.2.2 above.
 
 Delivery always runs in this order:
 
