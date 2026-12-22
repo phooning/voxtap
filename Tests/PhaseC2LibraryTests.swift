@@ -27,6 +27,12 @@ private func session(_ directory: URL, frames: Int = 48_000, status: String = "c
     return (item, audio, bytes)
 }
 
+func c21Session(_ directory: URL, frames: Int = 48_000, title: String = "Practice") throws -> (SessionMetadata, URL, [UInt8]) {
+    let (item, audio, bytes) = try session(directory, frames: frames, title: title)
+    // Stored dates have millisecond precision, so compare against what is on disk.
+    return (try SessionFiles.read(SessionMetadata.self, from: SessionFiles.url(directory, item.sessionID, ".user.json")), audio, bytes)
+}
+
 final class DerivativeLibraryTests: XCTestCase {
     func testMarkerRebasingUsesIntegerFramesAndPreservesEstimates() {
         let id = UUID()
@@ -148,6 +154,92 @@ final class DerivativeLibraryTests: XCTestCase {
                 XCTAssertEqual(entry.metadata?.markers.map(\.framePosition), [25_200])
             }
         }
+    }
+
+    func testC21SameSessionReplacementAndRecovery() throws {
+        for stage: Replacement.Stage? in [.journaled, .published, .metadataSaved, .originalsMoved, nil] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var (source, audio, bytes) = try session(directory)
+            source.favorite = true
+            try SessionFiles.save(source, in: directory)
+            do {
+                let (_, result) = try Replacement.replace(source: audio, sourceMetadata: source, sourceStatus: "Complete",
+                    captureNotes: [], range: 4_800..<43_200, format: .wav, title: "Practice.wav", directory: directory,
+                    failAfter: stage, preservingSession: true)
+                XCTAssertNil(stage)
+                XCTAssertEqual(result.sessionID, source.sessionID)
+            } catch is Replacement.SimulatedCrash { XCTAssertNotNil(stage) }
+            let entries = try RecordingLibrary.scan(directory)
+            XCTAssertEqual(entries.count, 1)
+            let entry = try XCTUnwrap(entries.first)
+            XCTAssertEqual(entry.sessionID, source.sessionID)
+            XCTAssertEqual(entry.metadata?.favorite, true)
+            XCTAssertEqual(entry.metadata?.notes, source.notes)
+            if stage != .journaled {
+                XCTAssertEqual(entry.audio?.lastPathComponent, "Practice.wav")
+                XCTAssertEqual(try c2Decode(try XCTUnwrap(entry.audio)).1, Array(bytes[4_800 * 8..<43_200 * 8]))
+                XCTAssertEqual(entry.metadata?.markers.map(\.framePosition), [25_200])
+            } else {
+                XCTAssertEqual(entry.audio, audio)
+            }
+            XCTAssertEqual(try RecordingLibrary.scan(directory).map(\.sessionID), [source.sessionID])
+        }
+    }
+
+    func testC21PublishedDeliveryRecoveryKeepsOriginalAndGroupsOutput() throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, audio, _) = try session(directory)
+        let identity = try XCTUnwrap(RecordingIdentity.read(audio))
+        let destination = directory.appendingPathComponent("Practice.wav")
+        let intent = DeliveryPublication.Intent(session: source.sessionID, source: audio, sourceIdentity: identity,
+                                                destination: destination, deleteOriginal: true)
+        let request = AudioProcessingRequest(source: audio, sourceSessionID: source.sessionID, format: .wav, destination: destination)
+        _ = try AudioProcessor.process(request, options: ProcessingOptions(), progress: { _, _ in }) { staging, temporary, result in
+            try DeliveryPublication.publish(intent, staging: staging, temporary: temporary, result: result)
+        }
+        ProcessingStaging.release(intent.journalURL) // simulate process exit before metadata commit
+        let entries = try RecordingLibrary.scan(directory)
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.audio, audio)
+        XCTAssertEqual(entries.first?.renditions.first?.url, destination)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: intent.journalURL.path))
+        XCTAssertEqual(try RecordingLibrary.scan(directory).count, 1)
+    }
+
+    func testC21DeliveryPromotionRequiresOriginalIdentityAndPreservesMetadata() throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (source, audio, _) = try session(directory)
+        let identity = try XCTUnwrap(RecordingIdentity.read(audio))
+        let destination = directory.appendingPathComponent("Practice.wav")
+        let intent = DeliveryPublication.Intent(session: source.sessionID, source: audio, sourceIdentity: identity,
+                                                destination: destination, deleteOriginal: true)
+        let request = AudioProcessingRequest(source: audio, sourceSessionID: source.sessionID, format: .wav, destination: destination)
+        _ = try AudioProcessor.process(request, options: ProcessingOptions(), progress: { _, _ in }) { staging, temporary, result in
+            try DeliveryPublication.publish(intent, staging: staging, temporary: temporary, result: result)
+        }
+        defer { ProcessingStaging.release(intent.journalURL) }
+        let journal = try DeliveryPublication.read(intent.journalURL, directory: directory)
+        var wrong = SessionMetadata(title: "Unrelated", source: "Other")
+        XCTAssertThrowsError(try DeliveryPublication.attach(journal, directory: directory, to: &wrong, promote: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        var committed = source
+        try DeliveryPublication.attach(journal, directory: directory, to: &committed, promote: true)
+        try SessionFiles.save(committed, in: directory)
+        XCTAssertEqual(committed.audioFilename, destination.lastPathComponent)
+        XCTAssertEqual(committed.notes, source.notes)
+        XCTAssertEqual(committed.markers, source.markers)
+        XCTAssertEqual(committed.favorite, source.favorite)
+        ProcessingStaging.release(intent.journalURL)
+        let entries = try RecordingLibrary.scan(directory) // simulated interruption BEFORE Trash
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.audio, destination)
+        XCTAssertEqual(entries.first?.retainedOriginal, audio)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: intent.journalURL.path))
     }
 
     func testAmbiguousReplacementJournalIsKeptAndReported() throws {

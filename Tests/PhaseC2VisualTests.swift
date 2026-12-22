@@ -55,7 +55,7 @@ final class ProcessingVisualTests: XCTestCase {
 
         // Workflow B: a finished recording with a delivery conversion completed by the real queue.
         let manifest = Self.manifest(id: id, frames: UInt64(frames), audio: audio)
-        let result = SessionResult(manifest: manifest, audioURL: audio, manifestURL: nil)
+        let result = SessionResult(manifest: manifest, audioURL: audio, manifestURL: nil, audioIdentity: RecordingIdentity.read(audio))
         controller.enqueueDelivery(audio, session: id, title: item.title)
         try await waitUntil { if case .complete = controller.deliveryState { true } else { false } }
         try await render(CompletionReview(controller: controller, result: result, review: {}).padding(16),
@@ -63,7 +63,7 @@ final class ProcessingVisualTests: XCTestCase {
 
         let entries = try RecordingLibrary.scan(fixture)
         let source = try XCTUnwrap(entries.first { $0.metadata?.sessionID == id })
-        let subject = ProcessingSubject(entry: source, controller: controller)
+        let subject = try XCTUnwrap(ProcessingSubject(entry: source, controller: controller))
         try await render(TrimEditor(subject: subject, controller: controller, initialRange: 96_000..<432_000) { _ in },
                          size: NSSize(width: 900, height: 690), to: output.appendingPathComponent("C2-Trim-Editor.png"))
         try await render(ConvertSheet(subject: subject, controller: controller) { _ in },

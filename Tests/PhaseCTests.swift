@@ -63,6 +63,29 @@ final class SessionProductTests: XCTestCase {
         XCTAssertTrue(bounded.hasSuffix(" — 1970-01-01_00-00-00 (101).incomplete.caf"))
     }
 
+    func testC21ExplicitNamesAndOptionalDates() throws {
+        let date = Date(timeIntervalSince1970: 0)
+        var preferences = AppPreferences()
+        XCTAssertFalse(preferences.appendRecordingDate == true)
+        var naming = preferences.naming
+        naming.timeZone = TimeZone(secondsFromGMT: 0)!
+        XCTAssertEqual(naming.filename("Piano Improvisation", source: "Discord", date: date), "Piano Improvisation.caf")
+        XCTAssertEqual(naming.filename("Klavier — 琴.FLAC", source: "Discord", date: date, extension: ".flac"), "Klavier — 琴.flac")
+        XCTAssertEqual(naming.filename("", source: "Discord", date: date), "1970-01-01_00-00-00 — Discord.caf")
+        preferences.appendRecordingDate = true
+        preferences.order = SessionNaming.Order.titleFirst.rawValue
+        naming = preferences.naming
+        naming.timeZone = TimeZone(secondsFromGMT: 0)!
+        XCTAssertEqual(naming.filename("Practice.wav", source: "Discord", date: date), "Practice — 1970-01-01_00-00-00.caf")
+        // A missing key in persisted preferences must not enable destructive cleanup or dating.
+        var legacy = preferences
+        legacy.appendRecordingDate = nil
+        legacy.keepOriginal = nil
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(legacy))
+        XCTAssertEqual(decoded.naming.order, .titleOnly)
+        XCTAssertTrue(decoded.keepsOriginal)
+    }
+
     func testConcurrentExclusivePublicationWithCollisions() async throws {
         let directory = try temporaryFixture()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -118,9 +141,18 @@ final class SessionProductTests: XCTestCase {
         XCTAssertThrowsError(try SessionFiles.move(previous, directory: directory, metadata: item,
             naming: SessionNaming(order: .titleOnly), fileExtension: ".caf") { throw CaptureError("Break before metadata commit.") })
         XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        // Another annotation save lands after the file move but before rename recovery.
+        var stored = item
+        stored.title = "Previous title"
+        stored.audioFilename = previous.lastPathComponent
+        let pending = try SessionFiles.read(SessionFiles.RenameJournal.self, from: journal)
+        stored.audioIdentity = pending.next.audioIdentity
+        stored.notes = "Saved during recovery"
+        try SessionFiles.save(stored, in: directory)
         let post = try XCTUnwrap(RecordingLibrary.scan(directory).first)
         XCTAssertEqual(post.sessionID, id)
-        XCTAssertEqual(post.metadata?.notes, item.notes)
+        XCTAssertEqual(post.metadata?.title, item.title)
+        XCTAssertEqual(post.metadata?.notes, stored.notes)
         let recovered = try XCTUnwrap(post.metadata?.markers.first)
         let originalMarker = try XCTUnwrap(item.markers.first)
         XCTAssertEqual(recovered.id, originalMarker.id)
@@ -142,7 +174,7 @@ final class SessionProductTests: XCTestCase {
         XCTAssertEqual(rescanned.audio?.resolvingSymlinksInPath(), external.resolvingSymlinksInPath())
         XCTAssertEqual(rescanned.sessionID, id)
         XCTAssertTrue(rescanned.matches("discord opening") == false)
-        XCTAssertTrue(rescanned.matches("discord technical"))
+        XCTAssertTrue(rescanned.matches("discord recovery"))
     }
 
     func testTitleEditedDuringRecordingAndMarkerChangesPersist() throws {
@@ -159,7 +191,7 @@ final class SessionProductTests: XCTestCase {
         }
         let published = try draft.publish(staged, started: Date(), fileExtension: ".caf")
         XCTAssertEqual(published.lastPathComponent, "Đức Köln.caf")
-        XCTAssertNil(draft.complete(audio: published))
+        XCTAssertNil(draft.complete(audio: published, identity: RecordingIdentity.read(published)))
         let metadata = SessionFiles.url(directory, draft.id, ".user.json")
         var value = try SessionFiles.read(SessionMetadata.self, from: metadata)
         XCTAssertEqual(value.title, "Đức / Köln")
@@ -308,10 +340,11 @@ final class ProductPCMTests: XCTestCase {
         let before = try Data(contentsOf: source)
         XCTAssertThrowsError(try AudioExporter.export(source, to: output, format: .wav, range: 0..<3))
         let task = Task.detached {
-            withUnsafeCurrentTask { $0?.cancel() }
-            try AudioExporter.export(source, to: output, format: .wav)
+            try AudioProcessor.process(AudioProcessingRequest(source: source, format: .wav, destination: output)) { stage, fraction in
+                if stage == .converting && fraction == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
         }
-        do { try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        do { _ = try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["source.caf"])
         XCTAssertEqual(try Data(contentsOf: source), before)
     }

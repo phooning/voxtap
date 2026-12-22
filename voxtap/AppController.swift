@@ -53,7 +53,7 @@ final class AppController: NSObject {
     private(set) var recordingStart: Date?
     let recorderTelemetry = RecorderTelemetry()
     let menuElapsed = MenuElapsed()
-    private(set) var result: SessionResult?
+    private(set) var result: SessionResult? { didSet { refreshCompletionFiles() } }
     private(set) var directory = UserDefaults.standard.url(forKey: "RecordingDirectory")
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/VoxTap", isDirectory: true)
     var sourceID: String?
@@ -79,7 +79,12 @@ final class AppController: NSObject {
     private(set) var activeSource: String?
     private(set) var activeMarkers: [SessionMarker] = []
     private(set) var storage: StorageForecast?
-    var showLibrary = false { didSet { updatePresentation() } }
+    var showLibrary = false {
+        didSet {
+            updatePresentation()
+            if !showLibrary { refreshCompletionFiles() }
+        }
+    }
     private(set) var windowVisible = false
     private(set) var compactVisible = false
     var recorderVisible: Bool { windowVisible && !showLibrary }
@@ -90,8 +95,63 @@ final class AppController: NSObject {
     let processing = ProcessingQueue()
     /// The automatic delivery job for the most recent recording, if one was queued.
     private(set) var deliveryJob: UUID?
+    /// nil inherits the persistent preference; a recorder toggle affects only the next capture.
+    var deleteOriginalOverride: Bool?
+    var deletesOriginalForRecording: Bool { activeDelivery?.deleteOriginal ?? deleteOriginalOverride ?? !preferences.keepsOriginal }
+    private var activeDelivery: DeliveryConfiguration?
+
+    struct CompletionFiles: Equatable {
+        var source: RecordingFile?
+        var delivery: RecordingFile?
+        var duration: Double?
+        var bytes: Int64?
+        var canonical: URL? { source?.url }
+        var delivered: URL? { delivery?.url }
+        /// What the user receives: the delivery when there is one, otherwise the primary file.
+        var final: URL? { delivered ?? canonical }
+    }
+
+    /// The format the current or next recording will be delivered in. Fixed once capture starts.
+    var recordingDeliveryFormat: AudioOutputFormat { activeDelivery?.format ?? preferences.deliveryFormat }
+    var recordingConverts: Bool { activeDelivery?.automatic ?? preferences.convertsAfterRecording }
+
+    private struct DeliveryConfiguration {
+        let format: AudioOutputFormat
+        let automatic: Bool
+        let deleteOriginal: Bool
+        let flacLevel: Int
+    }
+
+    static func completionFiles(for result: SessionResult) -> CompletionFiles {
+        var files = CompletionFiles()
+        if let native = result.audioURL {
+            let directory = native.deletingLastPathComponent()
+            files.duration = result.manifest.duration
+            let item = result.storedMetadata(in: directory)
+            files.source = result.canonicalFile(in: directory, metadata: item)
+            if let derivation = item?.derivation, derivation.sourceSampleRate > 0 {
+                files.duration = Double(derivation.outputFrameCount) / derivation.sourceSampleRate
+            }
+            if let delivery = item?.renditions?.last(where: { $0.role == .delivery }),
+               let url = SessionFiles.child(delivery.filename, of: directory), let identity = delivery.identity {
+                files.delivery = RecordingFile(url: url, identity: identity).available
+            }
+            files.bytes = files.final.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }.map(Int64.init)
+        }
+        return files
+    }
+
+    func refreshCompletionFiles() {
+        let files = result.map(Self.completionFiles(for:)) ?? CompletionFiles()
+        if completionFiles != files { completionFiles = files }
+    }
     /// Incremented when processing changes files in the library folder.
-    private(set) var libraryRevision = 0
+    private(set) var libraryRevision = 0 { didSet { refreshCompletionFiles() } }
+    /// Files belonging to the recording shown as just completed. Resolved from the saved metadata when
+    /// something changes, so playback redraws never read sidecars from disk.
+    private(set) var completionFiles = CompletionFiles()
+    /// Lets recovery tests interrupt delivery at a transaction boundary.
+    @ObservationIgnored var deliveryCheckpoint: @Sendable (DeliveryPublication.Stage) throws -> Void = { _ in }
     /// The batch shown in the library, if any.
     var activeBatch: UUID?
     /// A recording the library should select when it next appears.
@@ -120,9 +180,14 @@ final class AppController: NSObject {
     var canStart: Bool { phase.canStart && target != nil && sourceError == nil && !restartRequired && !fileWorkBusy }
     var filenamePreview: String {
         let source = activeSource ?? selected?.name ?? "Recording"
-        let date = recordingStart ?? Date()
-        return draft?.preview(title: sessionName, date: date, source: source)
-            ?? preferences.naming.filename(sessionName, source: source, date: date)
+        // Between recordings this previews the next one, not the time the last one started.
+        let date = (phase.isBusy ? recordingStart : nil) ?? Date()
+        let configuration = activeDelivery
+        let format = configuration?.automatic == true ? configuration?.format ?? .caf
+            : configuration == nil && preferences.convertsAfterRecording ? preferences.deliveryFormat : .caf
+        let ext = "." + format.suffix
+        return draft?.preview(title: sessionName, date: date, source: source, fileExtension: ext)
+            ?? preferences.naming.filename(sessionName, source: source, date: date, extension: ext)
     }
     var activeTitle: String {
         preferences.naming.displayTitle(sessionName, source: activeSource ?? "Recording", date: recordingStart ?? Date())
@@ -210,6 +275,8 @@ final class AppController: NSObject {
             return
         }
         deliveryJob = nil
+        activeDelivery = DeliveryConfiguration(format: preferences.deliveryFormat, automatic: preferences.convertsAfterRecording,
+                                               deleteOriginal: deletesOriginalForRecording, flacLevel: preferences.flacCompressionLevel)
         showLibrary = false
         self.draft = draft
         if let key = selected?.preferenceKey {
@@ -273,62 +340,110 @@ final class AppController: NSObject {
 
     /// Queues post-recording delivery of a finalized, verified native recording. The native file stays
     /// authoritative: a failed or cancelled conversion leaves it untouched.
-    func enqueueDelivery(_ audio: URL, session: UUID, title: String) {
-        let format = preferences.deliveryFormat
-        guard format != .caf else { return }
+    func enqueueDelivery(_ audio: URL, session: UUID, title: String, format requestedFormat: AudioOutputFormat? = nil,
+                         deleteOriginal: Bool? = nil, flacLevel: Int? = nil, sourceIdentity: RecordingIdentity? = nil) {
+        let format = requestedFormat ?? preferences.deliveryFormat
         let directory = audio.deletingLastPathComponent()
+        guard format != .caf, let identity = sourceIdentity ?? (try? SessionFiles.load(session, in: directory))?.audioIdentity,
+              RecordingIdentity.read(audio) == identity else { return }
         let destination = Self.availableName(stem: Self.stem(audio), extension: format.suffix, in: directory)
-        let keep = preferences.keepsOriginal
-        let request = AudioProcessingRequest(source: audio, sourceSessionID: session, format: format, destination: destination,
-                                             flacCompressionLevel: format.container == .flac ? preferences.flacCompressionLevel : nil)
-        deliveryJob = processing.enqueue(request, title: title, kind: .delivery) { [weak self] job, outcome in
-            guard let self, case .success(let result) = outcome else { return }
-            self.recordRendition(result, at: job.request.destination, role: .delivery, session: session,
-                                 directory: directory, source: keep ? nil : audio)
-        }
+        let intent = DeliveryPublication.Intent(session: session, source: audio, sourceIdentity: identity,
+                                                destination: destination, deleteOriginal: deleteOriginal ?? !preferences.keepsOriginal,
+                                                checkpoint: deliveryCheckpoint)
+        let request = AudioProcessingRequest(source: audio, sourceSessionID: session, sourceIdentity: identity,
+                                             format: format, destination: destination,
+                                             flacCompressionLevel: format.container == .flac ? (flacLevel ?? preferences.flacCompressionLevel) : nil)
+        deliveryJob = processing.enqueue(request, title: title, kind: .delivery, completion: { [weak self] _, outcome in
+            defer { ProcessingStaging.release(intent.journalURL) }
+            guard let self else { return }
+            defer { self.libraryRevision += 1 }
+            guard case .success = outcome else { return }
+            do {
+                try intent.checkpoint(.published)
+                let journal = try DeliveryPublication.read(intent.journalURL, directory: directory)
+                // Release only a player that holds the original; other library playback continues.
+                if journal.deleteOriginal { self.playback.close(ifPlaying: audio) }
+                // Commit the verified output and canonical reference atomically BEFORE Trash.
+                try self.updateSession(session, in: directory) { item in
+                    try DeliveryPublication.attach(journal, directory: directory, to: &item, promote: journal.deleteOriginal)
+                }
+                try intent.checkpoint(.committed)
+                if journal.deleteOriginal {
+                    // Recheck identity after the metadata commit; never Trash an unrelated path.
+                    guard RecordingIdentity.read(audio) == identity else {
+                        throw CaptureError("The original moved or changed before cleanup. It was not removed.")
+                    }
+                    try FileManager.default.trashItem(at: audio, resultingItemURL: nil)
+                    try intent.checkpoint(.originalTrashed)
+                    try self.updateSession(session, in: directory) { item in
+                        item.retainedOriginal = nil
+                        item.originalArchive = "Trash"
+                    }
+                }
+                try intent.checkpoint(.cleanupRecorded)
+                try FileManager.default.removeItem(at: intent.journalURL)
+            } catch {
+                self.exportError = "Delivery needs attention. The verified output and recoverable original are preserved where available. \(error.localizedDescription)"
+            }
+        }, staged: { staging, temporary, result in
+            try DeliveryPublication.publish(intent, staging: staging, temporary: temporary, result: result)
+        })
     }
 
-    /// Adds a verified rendition to its session. When `source` is given, the native original is
-    /// moved to the Trash after the fully verified delivery becomes the session's primary file.
-    func recordRendition(_ result: AudioProcessingResult, at url: URL, role: AudioRendition.Role, session: UUID,
-                         directory: URL, source: URL? = nil) {
+    /// Adds a verified, non-destructive alternative rendition to its session.
+    func recordRendition(_ result: AudioProcessingResult, at url: URL, source: RecordingFile,
+                         fallback: SessionMetadata, directory: URL) {
         defer { libraryRevision += 1 }
+        let key = MetadataAutosave.Key(directory: directory, recording: fallback.sessionID.uuidString)
+        var saved = true
         do {
-            try updateSession(session, in: directory) { item in
+            let item = try SessionFiles.exclusively {
+                guard RecordingIdentity.read(url) == result.outputIdentity else {
+                    throw CaptureError("The converted file changed before it could be linked.")
+                }
+                var item = try SessionFiles.establishCanonical(source, fallback: fallback, in: directory) {
+                    saved = self.metadata.flush(key)
+                }
                 var renditions = item.renditions ?? []
-                renditions.append(AudioRendition(role: role, url: url, result: result))
+                renditions.append(AudioRendition(role: .alternative, url: url, result: result))
                 item.renditions = renditions
+                item.updatedAt = Date()
+                try SessionFiles.save(item, in: directory)
+                return item
             }
-            guard let source, result.verification.level == "full", FileManager.default.fileExists(atPath: url.path) else { return }
-            try FileManager.default.trashItem(at: source, resultingItemURL: nil)
-            try updateSession(session, in: directory) { item in
-                item.audioFilename = url.lastPathComponent
-                item.audioIdentity = RecordingIdentity.read(url)
-                item.originalArchive = "Trash"
-            }
+            if saved { metadata.adopt(item, for: key) }
         } catch {
             exportError = "The converted file was saved, but the library could not record it. \(error.localizedDescription)"
         }
     }
 
     /// Read-modify-write of a session's editable metadata that keeps pending inspector edits.
-    func updateSession(_ id: UUID, in directory: URL, _ edit: (inout SessionMetadata) -> Void) throws {
+    func updateSession(_ id: UUID, in directory: URL, _ edit: (inout SessionMetadata) throws -> Void) throws {
         let key = MetadataAutosave.Key(directory: directory, recording: id.uuidString)
-        _ = metadata.flush(key)
-        var item = try metadata.value(for: key)
-            ?? SessionFiles.read(SessionMetadata.self, from: SessionFiles.url(directory, id, ".user.json"))
-        edit(&item)
-        item.updatedAt = Date()
-        try SessionFiles.save(item, in: directory)
-        metadata.adopt(item, for: key)
+        // A transaction can commit independently of a failed autosave. Keep the staged edits for retry.
+        let saved = metadata.flush(key)
+        let item = try SessionFiles.exclusively {
+            var item = try SessionFiles.load(id, in: directory)
+            try edit(&item)
+            item.updatedAt = Date()
+            try SessionFiles.save(item, in: directory)
+            return item
+        }
+        if saved { metadata.adopt(item, for: key) }
+    }
+
+    /// Calls back once no automatic delivery is unfinished, so quitting does not abandon the requested format.
+    func finishDeliveries(_ done: @escaping @MainActor () -> Void) {
+        Task {
+            while processing.hasDelivery { try? await Task.sleep(for: .milliseconds(50)) }
+            done()
+        }
     }
 
     func noteLibraryChanged() { libraryRevision += 1 }
 
     static func stem(_ audio: URL) -> String {
-        var name = audio.deletingPathExtension().lastPathComponent
-        if name.hasSuffix(".incomplete") { name = String(name.dropLast(".incomplete".count)) + ".incomplete" }
-        return name
+        audio.deletingPathExtension().lastPathComponent
     }
 
     static func availableName(stem: String, extension ext: String, in directory: URL) -> URL {
@@ -411,7 +526,7 @@ final class AppController: NSObject {
         }
     }
 
-    private func receive(_ event: CaptureEngine.Event) {
+    func receive(_ event: CaptureEngine.Event) {
         switch event {
         case .started: state.apply(.started)
         case .live(let snapshot):
@@ -428,10 +543,17 @@ final class AppController: NSObject {
             if preferences.reuseTitle != true, result.audioURL != nil { sessionName = "" }
             recorderTelemetry.suspend()
             restartRequired = result.manifest.restartRequired
-            state.apply(result.manifest.status == .complete ? .complete : .fail)
+            state.apply(result.manifest.finishedNormally ? .complete : .fail)
             processing.resume()
-            if let audio = result.audioURL, preferences.convertsAfterRecording {
-                enqueueDelivery(audio, session: result.manifest.id, title: activeTitleForResult(result))
+            let configuration = activeDelivery
+            activeDelivery = nil
+            deleteOriginalOverride = nil
+            if let audio = result.audioURL, let identity = result.audioIdentity, configuration?.automatic == true,
+               result.manifest.finishedNormally, result.manifest.containerFinalized {
+                enqueueDelivery(audio, session: result.manifest.id, title: activeTitleForResult(result),
+                                format: configuration?.format,
+                                deleteOriginal: result.manifest.status == .complete && configuration?.deleteOriginal == true,
+                                flacLevel: configuration?.flacLevel, sourceIdentity: identity)
             }
             onSettled?()
             onSettled = nil

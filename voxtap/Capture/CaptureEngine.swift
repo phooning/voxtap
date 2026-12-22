@@ -45,6 +45,9 @@ final class CaptureEngine: @unchecked Sendable {
         var lastFrames: UInt64 = 0
         var lastProgress = ContinuousClock.now
         var outputRunning = false
+        /// Set once, when the first finish request wins. A later click on Stop cannot relabel a failure.
+        var termination: SessionManifest.Termination?
+        var aborted = false
 
         init(id: UUID, target: CaptureTarget, directory: URL, hardware: any CaptureHardware,
              draft: RecordingDraft?, presentation: PresentationAccess?, report: @escaping Report) {
@@ -209,6 +212,7 @@ final class CaptureEngine: @unchecked Sendable {
             timer.resume()
         } catch {
             recording.ownedSetupFile = (error as? PCMWriter.SetupError)?.ownedURL
+            recording.aborted = true
             recording.errors.append(error.localizedDescription)
             finish(recording)
         }
@@ -281,6 +285,7 @@ final class CaptureEngine: @unchecked Sendable {
 
     private func fail(_ recording: Session, _ reason: String) {
         recording.errors.append(reason)
+        recording.aborted = true
         finish(recording)
     }
 
@@ -289,7 +294,9 @@ final class CaptureEngine: @unchecked Sendable {
         recording.end = Date()
         recording.stopClock = .now
         recording.drainDeadline = .now + quiescenceTimeout
-        if let reason = requestLock.withLock({ request?.stopReason }) { recording.errors.append(reason) }
+        let (requested, reason) = requestLock.withLock { (request?.stopRequested == true, request?.stopReason) }
+        if let reason { recording.errors.append(reason) }
+        recording.termination = requested && reason == nil && !recording.aborted ? .user : .interrupted
         recording.timer?.cancel()
         recording.timer = nil
         emit(.finalizing, to: recording)
@@ -392,7 +399,11 @@ final class CaptureEngine: @unchecked Sendable {
             }
             do {
                 if let verification, verification.storedFrames > 0, writerStats.fileError == nil, recording.accountingStable {
-                    let suffix = recording.errors.isEmpty ? ".caf" : ".incomplete.caf"
+                    // A normal user stop can close a valid container even when capture diagnostics
+                    // report gaps. Keep those errors in the manifest, not in the requested filename.
+                    // Preserve the legacy suffix for abnormal termination and capture-only tools.
+                    let cleanNamedFile = recording.draft != nil && recording.termination == .user && verification.storedFrames == writerStats.framesWritten
+                    let suffix = recording.errors.isEmpty || cleanNamedFile ? ".caf" : ".incomplete.caf"
                     try checkpoint(.finalRename)
                     if let draft = recording.draft {
                         audioURL = try draft.publish(pending, started: recording.start ?? recording.attemptedAt, fileExtension: suffix)
@@ -415,6 +426,7 @@ final class CaptureEngine: @unchecked Sendable {
             }
         }
 
+        let audioIdentity = audioURL.flatMap(RecordingIdentity.read)
         let retainedAudio = audioURL != nil && (verification?.storedFrames ?? writerStats.framesWritten) > 0
         let recordedFrames = verification?.storedFrames ?? writerStats.framesWritten
         let format = recording.format
@@ -437,7 +449,7 @@ final class CaptureEngine: @unchecked Sendable {
             formatChanges: recording.formatChanges, outputFilename: audioURL?.lastPathComponent, outputBytes: bytes,
             status: recording.errors.isEmpty && verification != nil && audioURL != nil
                 ? .complete : (retainedAudio ? .incomplete : .failed),
-            errors: recording.errors, warnings: recording.warnings
+            errors: recording.errors, warnings: recording.warnings, termination: recording.termination
         )
         var savedManifest: URL?
         do {
@@ -454,9 +466,9 @@ final class CaptureEngine: @unchecked Sendable {
             restartRequired = recording.restartRequired
             request = nil
         }
-        let annotationsError = recording.draft?.complete(audio: audioURL)
+        let annotationsError = recording.draft?.complete(audio: audioURL, identity: audioIdentity)
         emit(.finished(SessionResult(manifest: manifest, audioURL: audioURL, manifestURL: savedManifest,
-                                     annotationsError: annotationsError)), to: recording)
+                                     audioIdentity: audioIdentity, annotationsError: annotationsError)), to: recording)
     }
 
     private static func seconds(_ duration: Duration) -> Double {

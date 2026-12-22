@@ -27,6 +27,11 @@ struct ContentView: View {
                 .disabled(controller.phase.isBusy || controller.fileWorkBusy)
             }
         }
+        .alert("VoxTap", isPresented: Binding(
+            get: { controller.exportError != nil }, set: { if !$0 { controller.exportError = nil } }
+        )) {} message: {
+            Text(controller.exportError ?? "")
+        }
         .background(WindowVisibility(closed: {
             controller.playback.close()
             _ = controller.metadata.flush()

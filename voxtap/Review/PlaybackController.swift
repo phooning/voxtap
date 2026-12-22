@@ -11,7 +11,7 @@ final class PlaybackController {
     private(set) var loading = false
     private(set) var error: String?
 
-    private var file: URL?
+    private var file: RecordingFile?
     private var player: AVAudioPlayer?
     private var timer: Task<Void, Never>?
     private var preparation: Task<Void, Never>?
@@ -25,9 +25,14 @@ final class PlaybackController {
     }
 
     func load(_ url: URL?, duration: Double?) {
-        if file != url {
+        let file = url.flatMap { url in RecordingIdentity.read(url).map { RecordingFile(url: url, identity: $0) } }
+        load(recording: file, duration: duration)
+    }
+
+    func load(recording file: RecordingFile?, duration: Double?) {
+        if self.file != file {
             close()
-            file = url
+            self.file = file
         }
         if player == nil { self.duration = duration ?? 0 }
     }
@@ -46,6 +51,11 @@ final class PlaybackController {
 
     func play(range: Range<Double>? = nil) {
         guard let file else { return }
+        guard file.available != nil else {
+            close()
+            error = "The recording moved or changed. Refresh the library and try again."
+            return
+        }
         if let player {
             begin(player, range: range)
             return
@@ -55,7 +65,12 @@ final class PlaybackController {
         error = nil
         preparation = Task { [weak self] in
             do {
-                let prepared = try await reviewWork { try PreparedPlayer(audio: AVAudioPlayer(contentsOf: file)) }
+                let prepared = try await reviewWork {
+                    try file.check()
+                    let audio = try AVAudioPlayer(contentsOf: file.url)
+                    try file.check()
+                    return PreparedPlayer(audio: audio)
+                }
                 guard !Task.isCancelled, let self else { return }
                 let audio = prepared.audio
                 loading = false
@@ -134,6 +149,10 @@ final class PlaybackController {
         guard seconds.isFinite else { return }
         position = max(0, min(seconds, duration))
         player?.currentTime = position
+    }
+
+    func close(ifPlaying url: URL) {
+        if file?.url.standardizedFileURL == url.standardizedFileURL { close() }
     }
 
     func close() {

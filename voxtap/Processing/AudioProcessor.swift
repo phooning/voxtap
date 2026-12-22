@@ -5,6 +5,7 @@ import Foundation
 struct AudioProcessingRequest: Sendable {
     var source: URL
     var sourceSessionID: UUID? = nil
+    var sourceIdentity: RecordingIdentity? = nil
     /// Half-open source frame range `[start, end)`; nil processes the whole recording.
     var frameRange: Range<UInt64>? = nil
     var format: AudioOutputFormat
@@ -31,6 +32,7 @@ struct AudioProcessingResult: Codable, Sendable, Equatable {
     let counters: ConversionCounters
     let verification: ProcessingVerification
     let outputBytes: Int64
+    let outputIdentity: RecordingIdentity
     let flacCompressionLevel: Int?
     let seconds: Double
     let verificationSeconds: Double
@@ -45,7 +47,7 @@ struct AudioProcessingResult: Codable, Sendable, Equatable {
             parts.append("\(nonfinite.formatted()) nonfinite \(nonfinite == 1 ? "sample was" : "samples were") written as zero.")
         }
         guard !parts.isEmpty else { return nil }
-        return parts.joined(separator: " ") + " The original recording is unchanged. Use CAF or native WAV when exact floating-point preservation matters."
+        return parts.joined(separator: " ") + " Use CAF or native WAV when exact floating-point preservation matters."
     }
 
     var summary: String {
@@ -143,7 +145,10 @@ enum AudioProcessor {
                         progress: @Sendable (ProcessingStage, Double) -> Void,
                         staged: ((URL, URL, AudioProcessingResult) throws -> Void)?) throws -> AudioProcessingResult {
         let started = ContinuousClock.now
+        let source = request.sourceIdentity.map { RecordingFile(url: request.source, identity: $0) }
+        try source?.check()
         let reader = try AudioReader(request.source)
+        try source?.check()
         let plan = try plan(request, reader: reader)
         let count = plan.range.upperBound - plan.range.lowerBound
         let directory = request.destination.deletingLastPathComponent()
@@ -225,6 +230,9 @@ enum AudioProcessor {
         progress(.converting, 1)
         try Task.checkCancellation()
 
+        guard let outputIdentity = RecordingIdentity.read(temporary) else {
+            throw CaptureError("The staged recording could not be identified.")
+        }
         let verificationStarted = ContinuousClock.now
         var expected = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         if options.fault == .verificationMismatch { expected = String(expected.reversed()) }
@@ -232,6 +240,7 @@ enum AudioProcessor {
                                       digest: expected, progress: progress)
         let attributes = try FileManager.default.attributesOfItem(atPath: temporary.path)
         let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        try RecordingFile(url: temporary, identity: outputIdentity).check()
         try Task.checkCancellation()
 
         let finishedConverting = ContinuousClock.now
@@ -242,7 +251,7 @@ enum AudioProcessor {
             sourceRepresentation: reader.summary,
             outputRepresentation: try NativePCM(plan.output).representation,
             policy: plan.conversion.policy, counters: counters, verification: verification,
-            outputBytes: bytes, flacCompressionLevel: level,
+            outputBytes: bytes, outputIdentity: outputIdentity, flacCompressionLevel: level,
             seconds: Self.seconds(started.duration(to: finishedConverting)),
             verificationSeconds: Self.seconds(verificationStarted.duration(to: finishedConverting)))
         if let staged {

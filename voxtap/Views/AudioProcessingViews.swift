@@ -4,7 +4,8 @@ import SwiftUI
 /// A recording that can be trimmed or converted, from the recorder's completion or the library.
 struct ProcessingSubject: Identifiable, Sendable {
     let id: String
-    let url: URL
+    let file: RecordingFile
+    var url: URL { file.url }
     let metadata: SessionMetadata
     let captureStatus: String
     let captureNotes: [String]
@@ -16,11 +17,16 @@ struct ProcessingSubject: Identifiable, Sendable {
     var stem: String { SessionNaming.sanitize(title) }
 
     @MainActor
-    init(entry: LibraryRecording, controller: AppController) {
-        let audio = entry.audio ?? URL(fileURLWithPath: "/dev/null")
+    init?(entry: LibraryRecording, controller: AppController) {
+        guard let file = entry.recordingFile?.available else { return nil }
         id = entry.id
-        url = audio
-        metadata = controller.metadata.value(for: .init(directory: controller.directory, recording: entry.id)) ?? entry.editable()
+        self.file = file
+        let item = controller.metadata.value(for: .init(directory: controller.directory, recording: entry.id)) ?? entry.processingMetadata()
+        guard item.audioIdentity == nil || item.audioIdentity == file.identity else { return nil }
+        var source = item
+        source.audioIdentity = file.identity
+        source.audioFilename = file.url.lastPathComponent
+        metadata = source
         captureStatus = entry.captureStatusLabel
         var notes = entry.derivation?.sourceCaptureNotes ?? ((entry.capture?.errors ?? []) + (entry.capture?.warnings ?? []))
         if entry.derivation == nil, entry.capture != nil, entry.capture?.sampleContinuityObserved != true {
@@ -28,27 +34,31 @@ struct ProcessingSubject: Identifiable, Sendable {
         }
         captureNotes = notes
         directory = controller.directory
-        inLibrary = audio.deletingLastPathComponent().resolvingSymlinksInPath() == controller.directory.resolvingSymlinksInPath()
+        inLibrary = file.url.deletingLastPathComponent().resolvingSymlinksInPath() == controller.directory.resolvingSymlinksInPath()
             && entry.sessionID != nil
         duration = entry.duration
     }
 
-    init(result: SessionResult, directory: URL) {
-        let audio = result.audioURL ?? URL(fileURLWithPath: "/dev/null")
+    init?(result: SessionResult, directory: URL) {
         let manifest = result.manifest
         id = manifest.id.uuidString
-        url = audio
-        var item = (try? SessionFiles.read(SessionMetadata.self, from: SessionFiles.url(directory, manifest.id, ".user.json")))
+        let stored = result.storedMetadata(in: directory)
+        guard let file = result.canonicalFile(in: directory, metadata: stored) else { return nil }
+        self.file = file
+        var item = stored
             ?? SessionMetadata(sessionID: manifest.id, title: "", source: manifest.target.name, date: manifest.startedAt ?? manifest.attemptedAt)
-        if item.audioFilename == nil { item.audioFilename = audio.lastPathComponent }
+        item.audioFilename = file.url.lastPathComponent
+        item.audioIdentity = file.identity
         metadata = item
-        captureStatus = manifest.status.label
+        captureStatus = manifest.outcomeLabel
         var notes = manifest.errors + manifest.warnings
         if !manifest.sampleContinuityObserved { notes.append("Continuous capture timing was not observed for the whole source recording.") }
         captureNotes = notes
         self.directory = directory
-        inLibrary = audio.deletingLastPathComponent().resolvingSymlinksInPath() == directory.resolvingSymlinksInPath()
-        duration = manifest.duration
+        inLibrary = file.url.deletingLastPathComponent().resolvingSymlinksInPath() == directory.resolvingSymlinksInPath()
+        if let derivation = item.derivation, derivation.sourceSampleRate > 0 {
+            duration = Double(derivation.outputFrameCount) / derivation.sourceSampleRate
+        } else { duration = manifest.duration }
     }
 
     /// The format that keeps a source's representation, for trim-only saves.
@@ -80,7 +90,8 @@ struct TrimEditor: View {
     @State private var name = ""
     @State private var format = AudioOutputFormat.caf
     @State private var replace = false
-    @State private var confirmingReplace = false
+    @State private var trashOriginal = true
+    @State private var resolvedName = ""
     @State private var working: Task<Void, Never>?
     @State private var progress: Double?
     @State private var failure: String?
@@ -88,6 +99,7 @@ struct TrimEditor: View {
     @FocusState private var focused: Field?
 
     private enum Field: Hashable { case start, end, name }
+    private struct OutputName: Equatable { let name: String, format: AudioOutputFormat, replace: Bool }
 
     private var rate: Double { overview?.rate ?? 0 }
     private var playback: PlaybackController { controller.playback }
@@ -124,13 +136,11 @@ struct TrimEditor: View {
         .disabled(working != nil && progress == nil)
         .task { await load() }
         .task(id: viewport?.visible) { await refine() }
-        .onDisappear { playback.pause(); working?.cancel() }
-        .confirmationDialog("Replace “\(subject.title)” with the trimmed recording?", isPresented: $confirmingReplace) {
-            Button("Replace and Keep Original") { save(replace: true, trashOriginal: false) }
-            Button("Replace and Move Original to Trash", role: .destructive) { save(replace: true, trashOriginal: true) }
-        } message: {
-            Text(replaceWarning)
+        .onChange(of: OutputName(name: name, format: format, replace: replace), initial: true) { _, _ in
+            resolvedName = Derivation.resolvedName(name, extension: format.suffix, in: subject.directory,
+                                                   replacing: replace ? subject.metadata : nil)
         }
+        .onDisappear { playback.pause(); working?.cancel() }
         .alert("Trim Recording", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {} message: {
             Text(failure ?? "")
         }
@@ -273,6 +283,15 @@ struct TrimEditor: View {
                 }
                 .pickerStyle(.radioGroup).labelsHidden().disabled(!subject.inLibrary)
             }
+            if replace {
+                GridRow {
+                    Text("Original")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Move original to Trash after saving", isOn: $trashOriginal)
+                        Text(replaceWarning).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             GridRow {
                 Text("Output")
                 Text(destinationLabel).font(.callout).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
@@ -295,14 +314,13 @@ struct TrimEditor: View {
     }
 
     private var destinationLabel: String {
-        let file = SessionNaming.fit(SessionNaming.sanitize(name), suffix: "." + format.suffix)
-        return "\(file) in \(subject.directory.displayLocation)" + (replace ? " · original moves to “Replaced Originals”" : "")
+        return "\(resolvedName) in \(subject.directory.displayLocation)" + (replace ? (trashOriginal ? " · original moves to Trash" : " · original archived") : "")
     }
 
     private var replaceWarning: String {
         guard rate > 0 else { return "" }
         let before = TrimRange.timestamp(trim.total, rate: rate), after = TrimRange.timestamp(trim.count, rate: rate)
-        return "The library entry will show the trimmed audio. Its duration changes from \(before) to \(after) and it will be stored as \(format.title). The original audio, capture manifest and notes are preserved in “Replaced Originals” in the recording folder unless you move them to the Trash."
+        return "The recording changes from \(before) to \(after). Audio outside the selected range is recoverable only from the " + (trashOriginal ? "Trash." : "Replaced Originals archive.")
     }
 
     private var footer: some View {
@@ -313,11 +331,8 @@ struct TrimEditor: View {
             }
             Spacer()
             Button("Cancel") { finished(nil) }.keyboardShortcut(.cancelAction).disabled(working != nil)
-            Button(replace ? "Replace Recording…" : "Save Trimmed") {
-                if replace {
-                    if controller.preferences.askBeforeReplacing != false { confirmingReplace = true }
-                    else { save(replace: true, trashOriginal: false) }
-                } else { save(replace: false, trashOriginal: false) }
+            Button("Save") {
+                save(replace: replace, trashOriginal: replace && trashOriginal)
             }
             .keyboardShortcut(.defaultAction)
             .disabled(overview == nil || working != nil || !trim.isValid || name.trimmingCharacters(in: .whitespaces).isEmpty
@@ -336,21 +351,28 @@ struct TrimEditor: View {
     }
 
     private func load() async {
-        name = "\(subject.title) — Trimmed"
-        let url = subject.url, session = subject.metadata.sessionID
+        name = SessionNaming.audioStem(subject.title)
+        let file = subject.file, url = file.url, session = subject.metadata.sessionID
         source = try? await reviewWork {
+            try file.check()
             let reader = try AudioReader(url)
+            try file.check()
             return ConvertSheet.ReaderInfo(summary: reader.summary, format: reader.format, frames: reader.frames, sourceBits: reader.sourceBits)
         }
         format = ProcessingSubject.matchingFormat(url: url, bits: source?.sourceBits)
-        playback.load(url, duration: subject.duration)
+        playback.load(recording: file, duration: subject.duration)
         playback.configure(speed: 1, volume: controller.preferences.playbackVolume)
         do {
-            let data = try await reviewWork { try WaveformAnalyzer.load(url, sessionID: session) }
+            let data = try await reviewWork {
+                try file.check()
+                let waveform = try WaveformAnalyzer.load(url, sessionID: session)
+                try file.check()
+                return waveform
+            }
             overview = data
             viewport = WaveformViewport(total: data.timeline.upperBound)
             trim = TrimRange(total: data.timeline.upperBound, retained: initialRange)
-            playback.load(url, duration: Double(data.timeline.upperBound) / data.rate)
+            playback.load(recording: file, duration: Double(data.timeline.upperBound) / data.rate)
             syncText()
         } catch is CancellationError {
         } catch { loadError = error.localizedDescription }
@@ -358,10 +380,15 @@ struct TrimEditor: View {
 
     private func refine() async {
         guard let visible = viewport?.visible, visible != overview?.timeline else { return }
-        let url = subject.url
+        let file = subject.file
         do {
             try await Task.sleep(for: .milliseconds(90))
-            let refined = try await reviewWork { try WaveformAnalyzer.detail(url, range: visible) }
+            let refined = try await reviewWork {
+                try file.check()
+                let waveform = try WaveformAnalyzer.detail(file.url, range: visible)
+                try file.check()
+                return waveform
+            }
             if !Task.isCancelled { detail = refined }
         } catch {}
     }
@@ -369,6 +396,7 @@ struct TrimEditor: View {
     private func save(replace: Bool, trashOriginal: Bool) {
         guard working == nil, !controller.fileWorkBusy else { return }
         playback.close()
+        controller.playback.close()
         let subject = self.subject, range = trim.retained, format = self.format
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let level = format.container == .flac ? controller.preferences.flacCompressionLevel : nil
@@ -385,17 +413,25 @@ struct TrimEditor: View {
                 }
                 let id: UUID
                 if replace {
-                    let metadata = subject.metadata
+                    guard !controller.processing.jobs.contains(where: { !$0.state.isFinished && $0.request.sourceSessionID == subject.metadata.sessionID }) else {
+                        throw CaptureError("Wait for this recording's delivery to finish before replacing it.")
+                    }
+                    let metadata = try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: subject.directory)
                     let (_, derived) = try await reviewWork {
                         try Replacement.replace(source: subject.url, sourceMetadata: metadata, sourceStatus: subject.captureStatus,
                                                 captureNotes: subject.captureNotes, range: range, format: format, title: title,
-                                                directory: subject.directory, flacLevel: level, progress: report)
+                                                directory: subject.directory, flacLevel: level, preservingSession: true, progress: report)
                     }
                     id = derived.sessionID
-                    controller.metadata.forgetSaved(.init(directory: subject.directory, recording: subject.id))
+                    controller.metadata.adopt(derived, for: .init(directory: subject.directory, recording: subject.id))
                     if trashOriginal, let archive = derived.originalArchive {
-                        try FileManager.default.trashItem(at: subject.directory.appendingPathComponent(archive), resultingItemURL: nil)
-                        try controller.updateSession(id, in: subject.directory) { $0.originalArchive = "Trash" }
+                        // The replacement is already committed, so a Trash failure must not look like a failed save.
+                        do {
+                            try FileManager.default.trashItem(at: subject.directory.appendingPathComponent(archive), resultingItemURL: nil)
+                            try controller.updateSession(id, in: subject.directory) { $0.originalArchive = "Trash" }
+                        } catch {
+                            controller.exportError = "The recording was replaced. Its original stays in “\(archive)” because it could not be moved to the Trash. \(error.localizedDescription)"
+                        }
                     }
                 } else {
                     let metadata = subject.metadata
@@ -409,6 +445,8 @@ struct TrimEditor: View {
                 finished(id)
             } catch is CancellationError {
             } catch {
+                // An interrupted replacement may be completed by the next library scan; reread metadata then.
+                controller.metadata.forgetSaved(.init(directory: subject.directory, recording: subject.id))
                 failure = error.localizedDescription
             }
         }
@@ -501,9 +539,11 @@ struct ConvertSheet: View {
                 otherFolder = controller.preferences.exportDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
                     ?? subject.directory
             }
-            let url = subject.url
+            let file = subject.file
             reader = try? await reviewWork {
-                let reader = try AudioReader(url)
+                try file.check()
+                let reader = try AudioReader(file.url)
+                try file.check()
                 return ReaderInfo(summary: reader.summary, format: reader.format, frames: reader.frames, sourceBits: reader.sourceBits)
             }
             if reader == nil { failure = "The recording could not be read." }
@@ -514,7 +554,7 @@ struct ConvertSheet: View {
     }
 
     private var folder: URL { otherFolder ?? subject.directory }
-    private var filename: String { SessionNaming.fit(SessionNaming.sanitize(name), suffix: "." + format.suffix) }
+    private var filename: String { SessionNaming.fit(SessionNaming.outputStem(name), suffix: "." + format.suffix) }
 
     private var destinationLabel: String {
         let place = otherFolder == nil ? "recording library" : folder.displayLocation
@@ -591,12 +631,14 @@ struct ConvertSheet: View {
             failure = "“\(filename)” already exists in that folder. Choose another name."
             return
         }
-        let request = AudioProcessingRequest(source: subject.url, sourceSessionID: subject.metadata.sessionID, frameRange: selected,
+        let request = AudioProcessingRequest(source: subject.url, sourceSessionID: subject.metadata.sessionID,
+                                             sourceIdentity: subject.file.identity, frameRange: selected,
                                              format: format, destination: destination, flacCompressionLevel: level)
-        let session = subject.metadata.sessionID, directory = subject.directory, library = otherFolder == nil && subject.inLibrary
+        let library = otherFolder == nil && subject.inLibrary
         job = controller.processing.enqueue(request, title: subject.title, kind: .batch) { job, outcome in
             guard library, case .success(let result) = outcome else { return }
-            controller.recordRendition(result, at: job.request.destination, role: .alternative, session: session, directory: directory)
+            controller.recordRendition(result, at: job.request.destination, source: subject.file,
+                                       fallback: subject.metadata, directory: subject.directory)
         }
     }
 }
@@ -687,7 +729,8 @@ struct BatchConvertSheet: View {
         let level = format.container == .flac ? controller.preferences.flacCompressionLevel : nil
         var reserved = Set<String>()
         for entry in entries {
-            guard let audio = entry.audio else { continue }
+            guard let file = entry.recordingFile else { continue }
+            let audio = file.url
             let folder = otherFolder ?? audio.deletingLastPathComponent()
             var destination = AppController.availableName(stem: AppController.stem(audio), extension: format.suffix, in: folder)
             var number = 2
@@ -696,13 +739,13 @@ struct BatchConvertSheet: View {
                 number += 1
             }
             reserved.insert(destination.path)
-            let request = AudioProcessingRequest(source: audio, sourceSessionID: entry.sessionID, format: format,
+            let request = AudioProcessingRequest(source: audio, sourceSessionID: entry.sessionID, sourceIdentity: file.identity, format: format,
                                                  destination: destination, flacCompressionLevel: level)
-            let library = otherFolder == nil && entry.metadata != nil
-            let session = entry.sessionID, directory = audio.deletingLastPathComponent()
+            let fallback = otherFolder == nil && entry.sessionID != nil ? entry.processingMetadata() : nil
             controller.processing.enqueue(request, title: entry.title, kind: .batch, batch: batch) { job, outcome in
-                guard library, let session, case .success(let result) = outcome else { return }
-                controller.recordRendition(result, at: job.request.destination, role: .alternative, session: session, directory: directory)
+                guard let fallback, case .success(let result) = outcome else { return }
+                controller.recordRendition(result, at: job.request.destination, source: file,
+                                           fallback: fallback, directory: audio.deletingLastPathComponent())
             }
         }
         controller.activeBatch = batch

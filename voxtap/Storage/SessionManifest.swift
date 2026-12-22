@@ -150,6 +150,9 @@ struct SessionManifest: Codable, Sendable {
         }
     }
 
+    /// How the capture ended, independently of whether its audio is intact.
+    enum Termination: String, Codable, Sendable { case user, interrupted }
+
     let schemaVersion: Int
     let id: UUID
     let target: CaptureTarget
@@ -177,6 +180,26 @@ struct SessionManifest: Codable, Sendable {
     var status: Status
     var errors: [String]
     let warnings: [String]
+    /// Absent in manifests written before Phase C.2.1.
+    var termination: Termination? = nil
+
+    /// The container closed and its stored frames match the writer's confirmed count.
+    var containerFinalized: Bool {
+        writer.closed && writer.fileError == nil && accountingStable && writer.framesWritten > 0 &&
+            fileVerification?.storedFrames == writer.framesWritten
+    }
+
+    /// The user stopped the recording and its file is finalized. Capture errors, if any, stay in `errors`
+    /// and keep `status` incomplete: this describes the lifecycle, not the integrity of the audio.
+    var finishedNormally: Bool {
+        status == .complete || (termination == .user && containerFinalized && outputFilename?.hasSuffix(".incomplete.caf") == false
+            && outputFilename?.hasSuffix(".inprogress.caf") == false)
+    }
+
+    var outcomeLabel: String {
+        guard finishedNormally else { return status.label }
+        return status == .complete && warnings.isEmpty ? "Complete" : "Complete with warnings"
+    }
 
     func write(to url: URL, exclusive: Bool = false) throws {
         let encoder = JSONEncoder()
@@ -197,7 +220,31 @@ struct SessionResult: Sendable {
     let manifest: SessionManifest
     let audioURL: URL?
     let manifestURL: URL?
-    var annotationsError: String? = nil
+    let audioIdentity: RecordingIdentity?
+    let annotationsError: String?
+
+    init(manifest: SessionManifest, audioURL: URL?, manifestURL: URL?,
+         audioIdentity: RecordingIdentity? = nil, annotationsError: String? = nil) {
+        self.manifest = manifest
+        self.audioURL = audioURL
+        self.manifestURL = manifestURL
+        self.audioIdentity = audioIdentity
+        self.annotationsError = annotationsError
+    }
+
+    func storedMetadata(in directory: URL) -> SessionMetadata? {
+        try? SessionFiles.load(manifest.id, in: directory)
+    }
+
+    /// Once a canonical file has been committed, that association is authoritative.
+    func canonicalFile(in directory: URL, metadata: SessionMetadata?) -> RecordingFile? {
+        if let identity = metadata?.audioIdentity {
+            guard let url = SessionFiles.child(metadata?.audioFilename, of: directory) else { return nil }
+            return RecordingFile(url: url, identity: identity).available
+        }
+        guard let audioURL, let audioIdentity else { return nil }
+        return RecordingFile(url: audioURL, identity: audioIdentity).available
+    }
 }
 
 struct LiveCapture: Sendable {

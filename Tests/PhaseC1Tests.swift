@@ -122,7 +122,10 @@ final class PhaseC1Tests: XCTestCase {
     @MainActor
     func testPlaybackDropsPendingOpenAfterFileChange() async throws {
         let player = PlaybackController()
-        player.load(URL(fileURLWithPath: "/nonexistent-voxtap-pending.caf"), duration: 1)
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (_, audio, _) = try c21Session(directory)
+        player.load(audio, duration: 1)
         player.play()
         XCTAssertTrue(player.loading)
         player.load(nil, duration: nil)

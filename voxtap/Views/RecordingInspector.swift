@@ -23,7 +23,7 @@ struct RecordingInspector: View {
     @State private var viewport: WaveformViewport?
     @State private var detail: WaveformData?
     @State private var selectedMarker: UUID?
-    @State private var loadedURL: URL?
+    @State private var loadedFile: RecordingFile?
     @State private var playbackDrag = false
     @State private var sliderValue = 0.0
     @State private var showExport = false
@@ -63,37 +63,48 @@ struct RecordingInspector: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: LoadKey(url: entry.audio, visible: controller.windowVisible)) {
-            if loadedURL != entry.audio {
-                loadedURL = entry.audio
+        .task(id: LoadKey(file: entry.recordingFile, visible: controller.windowVisible)) {
+            if loadedFile != entry.recordingFile {
+                loadedFile = entry.recordingFile
                 waveform = nil
                 waveformError = nil
                 viewport = nil
                 detail = nil
                 region = nil
             }
-            guard controller.windowVisible, let file = entry.audio else { return }
-            playback.load(file, duration: waveform.map { Double($0.timeline.upperBound) / $0.rate } ?? entry.duration)
+            guard controller.windowVisible else { return }
+            let file = entry.recordingFile
+            playback.load(recording: file, duration: waveform.map { Double($0.timeline.upperBound) / $0.rate } ?? entry.duration)
             configurePlayback()
-            guard waveform == nil else { return }
+            guard let file, waveform == nil else { return }
             let session = entry.sessionID
             do {
-                let result = try await reviewWork { try WaveformAnalyzer.load(file, sessionID: session) }
+                let result = try await reviewWork {
+                    try file.check()
+                    let waveform = try WaveformAnalyzer.load(file.url, sessionID: session)
+                    try file.check()
+                    return waveform
+                }
                 guard !Task.isCancelled else { return }
                 waveform = result
                 viewport = WaveformViewport(total: result.timeline.upperBound)
-                playback.load(file, duration: Double(result.timeline.upperBound) / result.rate)
+                playback.load(recording: file, duration: Double(result.timeline.upperBound) / result.rate)
             } catch is CancellationError {
             } catch {
                 waveformError = error.localizedDescription
             }
         }
-        .task(id: DetailKey(file: entry.audio, visible: controller.windowVisible, frames: viewport?.visible)) {
-            guard controller.windowVisible, let visible = viewport?.visible, let file = entry.audio,
+        .task(id: DetailKey(file: entry.recordingFile, visible: controller.windowVisible, frames: viewport?.visible)) {
+            guard controller.windowVisible, let visible = viewport?.visible, let file = entry.recordingFile,
                   visible != waveform?.timeline, detail?.timeline != visible else { return }
             do {
                 try await Task.sleep(for: .milliseconds(90))
-                let refined = try await reviewWork { try WaveformAnalyzer.detail(file, range: visible) }
+                let refined = try await reviewWork {
+                    try file.check()
+                    let waveform = try WaveformAnalyzer.detail(file.url, range: visible)
+                    try file.check()
+                    return waveform
+                }
                 guard !Task.isCancelled else { return }
                 detail = refined
             } catch is CancellationError {
@@ -135,12 +146,12 @@ struct RecordingInspector: View {
     }
 
     private struct LoadKey: Hashable {
-        let url: URL?
+        let file: RecordingFile?
         let visible: Bool
     }
 
     private struct DetailKey: Hashable {
-        let file: URL?
+        let file: RecordingFile?
         let visible: Bool
         let frames: Range<UInt64>?
     }
@@ -332,6 +343,8 @@ struct RecordingInspector: View {
                 Text("Notes").font(.headline)
                 Spacer()
                 switch controller.metadata.state(for: metadataKey) {
+                case .savedWithMarkerConflict:
+                    Text("Marker changes were discarded because the recording timeline changed.").foregroundStyle(.orange)
                 case .saving: Text("Saving…").foregroundStyle(.secondary)
                 case .saved: Text("Saved").foregroundStyle(.secondary)
                 case .failed(let reason):
@@ -454,14 +467,18 @@ struct RecordingInspector: View {
     }
 
     @ViewBuilder private var versions: some View {
-        if !entry.renditions.isEmpty || (entry.metadata?.originalArchive == "Trash" && entry.derivation == nil) {
+        if !entry.renditions.isEmpty || entry.retainedOriginal != nil || (entry.metadata?.originalArchive == "Trash" && entry.derivation == nil) {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Versions").font(.headline)
                 if let audio = entry.audio {
-                    versionRow(role: entry.derivation == nil ? "Original" : "Recording", label: entry.formatLabel ?? audio.pathExtension.uppercased(),
+                    let primaryIsDelivery = entry.renditions.contains { $0.url == audio }
+                    versionRow(role: primaryIsDelivery ? "Delivery" : entry.derivation == nil ? "Original" : "Recording", label: entry.formatLabel ?? audio.pathExtension.uppercased(),
                                detail: entry.metadata?.originalArchive == "Trash" ? "Native original moved to the Trash" : nil, url: audio)
                 }
-                ForEach(entry.renditions) { item in
+                if let original = entry.retainedOriginal {
+                    versionRow(role: "Original", label: "Native CAF", detail: "Retained after interrupted or unsuccessful cleanup", url: original)
+                }
+                ForEach(entry.renditions.filter { $0.url == nil || $0.url != entry.audio }) { item in
                     let rendition = item.rendition
                     let detail = (item.url == nil ? "File missing · " : "") + (rendition.policy.isExact ? "Exact samples" : "Quantized")
                         + " · verified" + (rendition.counters.saturatedSamples > 0 ? " · \(rendition.counters.saturatedSamples.formatted()) saturated" : "")
@@ -574,7 +591,7 @@ struct RecordingInspector: View {
     }
 
     private func selectExportDestination() {
-        guard !controller.fileWorkBusy, let input = entry.audio else { return }
+        guard !controller.fileWorkBusy, let input = entry.recordingFile else { return }
         let choice = exportChoice
         let frames = exportRange ? region : nil
         let panel = NSSavePanel()
@@ -592,7 +609,8 @@ struct RecordingInspector: View {
                 defer { stream.continuation.finish(); observer.cancel() }
                 do {
                     _ = try await reviewWork {
-                        try AudioExporter.export(input, to: output, format: choice, range: frames) { stream.continuation.yield($0) }
+                        try AudioExporter.export(input.url, to: output, format: choice, range: frames,
+                                                 sourceIdentity: input.identity) { stream.continuation.yield($0) }
                     }
                     exported = output
                 } catch is CancellationError {

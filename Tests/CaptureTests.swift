@@ -258,7 +258,9 @@ final class CaptureTests: XCTestCase {
                     let waveform = try XCTUnwrap(writer.visuals(writer: snapshot)?.waveform)
                     XCTAssertEqual(waveform.observedEnd, UInt64(expected.count / 2))
                     XCTAssertFalse(waveform.bins.isEmpty)
-                    XCTAssertTrue(zip(waveform.bins, waveform.bins.dropFirst()).allSatisfy { $0.end == $1.start })
+                    // The writer may skip display work past its 2 ms budget on a busy Mac; it must then report it.
+                    let contiguous = zip(waveform.bins, waveform.bins.dropFirst()).allSatisfy { $0.end == $1.start }
+                    XCTAssertTrue(contiguous || (snapshot.waveformFramesSkipped ?? 0) > 0)
                 } else {
                     XCTAssertNil(writer.visuals(writer: snapshot))
                     XCTAssertNil(access.takeForTest().batch)
@@ -445,6 +447,8 @@ private final class TestHardware: CaptureHardware, @unchecked Sendable {
     private let stuck: Bool
     private let invalidate: Bool
     private let routeFailure: Bool
+    private let gap: Bool
+    private let silent: Bool
     private var listener: (DispatchQueue, @Sendable () -> Void)?
     private var ownsTap = false
     private var ownsAggregate = false
@@ -454,7 +458,10 @@ private final class TestHardware: CaptureHardware, @unchecked Sendable {
     private var calls: [String] = []
 
     init(pcm: NativePCM, failStart: Bool = false, stage: Stage? = nil,
-         failures: Set<Cleanup> = [], stuck: Bool = false, invalidate: Bool = false, routeFailure: Bool = false) {
+         failures: Set<Cleanup> = [], stuck: Bool = false, invalidate: Bool = false, routeFailure: Bool = false,
+         gap: Bool = false, silent: Bool = false) {
+        self.gap = gap
+        self.silent = silent
         self.pcm = pcm
         self.failStart = failStart
         self.stage = stage
@@ -507,12 +514,15 @@ private final class TestHardware: CaptureHardware, @unchecked Sendable {
     func start() throws {
         record("start")
         if failStart { throw CaptureError("Injected start failure") }
-        if let pointer { push(pointer, interleaved: [0.5, -0.5, 0, 0]) }
+        if let pointer {
+            push(pointer, interleaved: silent ? [0, 0, 0, 0] : [0.5, -0.5, 0, 0])
+            if gap { push(pointer, interleaved: [1, 1], sampleTime: 900) }
+        }
     }
 
     func stop() -> [String] {
         record("stop")
-        if let pointer { push(pointer, interleaved: [1, 1], sampleTime: 2) }
+        if let pointer { push(pointer, interleaved: silent ? [0, 0] : [1, 1], sampleTime: 2) }
         return failures.contains(.stop) ? ["Injected stop failure"] : []
     }
 
@@ -787,15 +797,65 @@ final class LifecycleTests: XCTestCase {
         return result
     }
 
-    private func record(on engine: CaptureEngine, in directory: URL,
-                        whenStarted: (@MainActor @Sendable () -> Void)? = nil) async throws -> SessionResult {
+    func testC21LifecycleIsReportedSeparatelyFromCaptureIntegrity() async throws {
+        try await withDirectory { directory in
+            let pcm = try format()
+            func draft(_ title: String) -> RecordingDraft {
+                RecordingDraft(title: title, source: "Synthetic", directory: directory, naming: AppPreferences().naming)
+            }
+            // A normal stop with a real timestamp discontinuity: finished, but never reported as intact.
+            let gapped = CaptureEngine(makeHardware: { TestHardware(pcm: pcm, gap: true) })
+            let warned = try await record(on: gapped, in: directory, draft: draft("Gap"))
+            XCTAssertEqual(warned.audioURL?.lastPathComponent, "Gap.caf")
+            XCTAssertEqual(warned.manifest.status, .incomplete)
+            XCTAssertEqual(warned.manifest.termination, .user)
+            XCTAssertTrue(warned.manifest.containerFinalized && warned.manifest.finishedNormally)
+            XCTAssertEqual(warned.manifest.outcomeLabel, "Complete with warnings")
+            XCTAssertEqual(warned.manifest.capture.timestampDiscontinuities, 1)
+            XCTAssertTrue(warned.manifest.errors.contains { $0.contains("timestamp discontinuities") })
+            XCTAssertFalse(warned.manifest.sampleContinuityObserved)
+
+            let silence = CaptureEngine(makeHardware: { TestHardware(pcm: pcm, silent: true) })
+            let quiet = try await record(on: silence, in: directory, draft: draft("Silence"))
+            XCTAssertEqual(quiet.manifest.status, .complete)
+            XCTAssertEqual(quiet.manifest.outcomeLabel, "Complete with warnings")
+            XCTAssertEqual(quiet.audioURL?.lastPathComponent, "Silence.caf")
+
+            // A stop the app requested for its own reason is an interruption, whatever the file holds.
+            let sleeping = CaptureEngine(makeHardware: { TestHardware(pcm: pcm) })
+            let slept = try await record(on: sleeping, in: directory, draft: draft("Sleep")) {
+                sleeping.stop(reason: "Recording stopped because the Mac was preparing to sleep.")
+            }
+            XCTAssertEqual(slept.audioURL?.lastPathComponent, "Sleep.incomplete.caf")
+            XCTAssertEqual(slept.manifest.termination, .interrupted)
+            XCTAssertEqual(slept.manifest.outcomeLabel, "Incomplete")
+
+            // The device disappears and the user clicks Stop before the app reports it.
+            let lost = CaptureEngine(makeHardware: { TestHardware(pcm: pcm, invalidate: true) })
+            let invalid = try await record(on: lost, in: directory, draft: draft("Lost"), whenStarted: {}, onFinalizing: { lost.stop() })
+            XCTAssertEqual(invalid.manifest.termination, .interrupted)
+            XCTAssertEqual(invalid.audioURL?.lastPathComponent, "Lost.incomplete.caf")
+
+            let entries = try RecordingLibrary.scan(directory)
+            func status(_ title: String) -> LibraryRecording.Status? { entries.first { $0.title == title }?.status }
+            XCTAssertEqual(status("Gap"), .warnings)
+            XCTAssertEqual(status("Silence"), .complete)
+            XCTAssertEqual(status("Sleep"), .incomplete)
+            XCTAssertEqual(status("Lost"), .incomplete)
+            XCTAssertTrue(entries.first { $0.title == "Gap" }?.capture?.errors?.isEmpty == false)
+        }
+    }
+
+    private func record(on engine: CaptureEngine, in directory: URL, draft: RecordingDraft? = nil,
+                        whenStarted: (@MainActor @Sendable () -> Void)? = nil,
+                        onFinalizing: (@MainActor @Sendable () -> Void)? = nil) async throws -> SessionResult {
         let events = AsyncStream.makeStream(of: SessionResult.self)
         let timeout = Task {
             try await Task.sleep(for: .seconds(5))
             events.continuation.finish()
         }
         defer { timeout.cancel() }
-        let accepted = engine.start(target: target, directory: directory) { event in
+        let accepted = engine.start(target: target, directory: directory, draft: draft) { event in
             switch event {
             case .started:
                 XCTAssertFalse(engine.start(target: CaptureTarget(name: "Conflicting request", bundleID: nil, processes: []),
@@ -808,6 +868,7 @@ final class LifecycleTests: XCTestCase {
             case .finished(let result):
                 events.continuation.yield(result)
                 events.continuation.finish()
+            case .finalizing: onFinalizing?()
             default: break
             }
         }
