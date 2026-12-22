@@ -73,12 +73,6 @@ enum Replacement {
         let journalURL = journalURL(directory, id)
         ProcessingStaging.claim(journalURL)
         defer { ProcessingStaging.release(journalURL) }
-        let baseArchive = "\(archiveFolder)/VoxTap-\(sourceMetadata.sessionID.uuidString)"
-        let exists = FileManager.default.fileExists(atPath: directory.appendingPathComponent(baseArchive).path)
-        guard !exists || preservingSession else {
-            throw CaptureError("A replaced original for this recording already exists in “\(archiveFolder)”. Move it before replacing again.")
-        }
-        let archive = exists ? baseArchive + "-" + id.uuidString : baseArchive
         if preservingSession {
             guard sourceMetadata.audioFilename == audio.lastPathComponent, sourceMetadata.audioIdentity == sourceIdentity else {
                 throw CaptureError("Only the session's current canonical recording can be replaced.")
@@ -91,55 +85,77 @@ enum Replacement {
                                              destination: directory.appendingPathComponent(".voxtap-pending-\(id.uuidString).\(format.suffix)"),
                                              flacCompressionLevel: flacLevel)
         _ = try AudioProcessor.process(request, options: ProcessingOptions(), progress: progress) { staging, temporary, result in
-            try RecordingFile(url: audio, identity: sourceIdentity).check()
-            let stagedIdentity = result.outputIdentity
-            var derivative = Derivation.metadata(source: sourceMetadata, sourceStatus: sourceStatus, captureNotes: captureNotes,
-                                                 result: result, sourceFilename: audio.lastPathComponent, title: title,
-                                                 id: preservingSession ? sourceMetadata.sessionID : id)
-            if preservingSession {
-                derivative.favorite = sourceMetadata.favorite
-                derivative.createdAt = sourceMetadata.createdAt
-            }
-            derivative.audioIdentity = stagedIdentity
-            derivative.originalArchive = archive
-            var journal = Journal(sourceSessionID: sourceMetadata.sessionID,
-                                  sourceFiles: sessionFiles(sourceMetadata.sessionID, audio: audio, directory: directory),
-                                  sourceAudio: audio.lastPathComponent, sourceAudioIdentity: sourceIdentity,
-                                  staging: staging.lastPathComponent, stagedFilename: temporary.lastPathComponent,
-                                  stagedIdentity: stagedIdentity, derivative: derivative, archive: archive)
-            if preservingSession {
-                journal.transactionID = id
-                journal.previousMetadata = sourceMetadata
-                var originals: [String: RecordingIdentity] = [:]
-                for rendition in sourceMetadata.renditions ?? [] {
-                    if let identity = rendition.identity, rendition.filename != audio.lastPathComponent {
-                        originals[rendition.filename] = identity
+            // Encoding and verification run outside the lock. Revalidate and reserve publication
+            // against the current canonical association before any original can be displaced.
+            try SessionFiles.exclusively {
+                try RecordingFile(url: audio, identity: sourceIdentity).check()
+                let current: SessionMetadata
+                if preservingSession {
+                    guard let stored = try SessionFiles.loadIfPresent(sourceMetadata.sessionID, in: directory),
+                          stored.audioIdentity == sourceIdentity, stored.audioFilename == audio.lastPathComponent else {
+                        throw CaptureError("The canonical recording changed while the replacement was processing.")
                     }
+                    current = stored
+                    guard !FileManager.default.fileExists(atPath: SessionFiles.url(directory, current.sessionID, ".rename.json").path),
+                          !FileManager.default.fileExists(atPath: SessionFiles.url(directory, current.sessionID, ".delivery.json").path) else {
+                        throw CaptureError("Recover the pending rename or delivery before replacing this recording.")
+                    }
+                } else { current = sourceMetadata }
+                let baseArchive = "\(archiveFolder)/VoxTap-\(sourceMetadata.sessionID.uuidString)"
+                let exists = FileManager.default.fileExists(atPath: directory.appendingPathComponent(baseArchive).path)
+                guard !exists || preservingSession else {
+                    throw CaptureError("A replaced original for this recording already exists in “\(archiveFolder)”. Move it before replacing again.")
                 }
-                if let retained = sourceMetadata.retainedOriginal { originals[retained.filename] = retained.identity }
-                journal.additionalOriginals = originals
+                let archive = exists ? baseArchive + "-" + id.uuidString : baseArchive
+                let stagedIdentity = result.outputIdentity
+                var derivative = Derivation.metadata(source: current, sourceStatus: sourceStatus, captureNotes: captureNotes,
+                                                     result: result, sourceFilename: audio.lastPathComponent, title: title,
+                                                     id: preservingSession ? sourceMetadata.sessionID : id)
+                if preservingSession {
+                    derivative.favorite = current.favorite
+                    derivative.createdAt = current.createdAt
+                }
+                derivative.audioIdentity = stagedIdentity
+                derivative.originalArchive = archive
+                var journal = Journal(sourceSessionID: sourceMetadata.sessionID,
+                                      sourceFiles: sessionFiles(sourceMetadata.sessionID, audio: audio, directory: directory),
+                                      sourceAudio: audio.lastPathComponent, sourceAudioIdentity: sourceIdentity,
+                                      staging: staging.lastPathComponent, stagedFilename: temporary.lastPathComponent,
+                                      stagedIdentity: stagedIdentity, derivative: derivative, archive: archive)
+                if preservingSession {
+                    journal.transactionID = id
+                    journal.previousMetadata = current
+                    var originals: [String: RecordingIdentity] = [:]
+                    for rendition in current.renditions ?? [] {
+                        if let identity = rendition.identity, rendition.filename != audio.lastPathComponent {
+                            originals[rendition.filename] = identity
+                        }
+                    }
+                    if let retained = current.retainedOriginal { originals[retained.filename] = retained.identity }
+                    journal.additionalOriginals = originals
+                }
+                // Reserve a final name in the journal before the exclusive move.
+                let published = try SessionNaming.publish(temporary, candidate: {
+                    Derivation.candidate(title, number: $0, id: id, extension: format.suffix, in: directory)
+                }, move: { from, to in
+                    journal.derivative.audioFilename = to.lastPathComponent
+                    journal.displaced = preservingSession ? ownFile(at: to, journal: journal) : nil
+                    try SessionFiles.write(journal, to: journalURL)
+                    try reached(.journaled)
+                    if journal.displaced != nil {
+                        try FileManager.default.createDirectory(at: directory.appendingPathComponent(archive, isDirectory: true),
+                                                                withIntermediateDirectories: true)
+                        try displace(journal, directory: directory)
+                        try reached(.displaced)
+                    }
+                    do { try moveRecordingExclusively(from: from, to: to) } catch {
+                        try restoreDisplaced(journal, directory: directory)
+                        throw error
+                    }
+                })
+                try reached(.published)
+                outcome = (published, try complete(journal, journalURL: journalURL, directory: directory, reached: reached))
             }
-            // Reserve a final name in the journal before the exclusive move.
-            let published = try SessionNaming.publish(temporary, candidate: {
-                Derivation.candidate(title, number: $0, id: id, extension: format.suffix, in: directory)
-            }, move: { from, to in
-                journal.derivative.audioFilename = to.lastPathComponent
-                journal.displaced = preservingSession ? ownFile(at: to, journal: journal) : nil
-                try SessionFiles.write(journal, to: journalURL)
-                try reached(.journaled)
-                if journal.displaced != nil {
-                    try FileManager.default.createDirectory(at: directory.appendingPathComponent(archive, isDirectory: true),
-                                                            withIntermediateDirectories: true)
-                    try displace(journal, directory: directory)
-                    try reached(.displaced)
-                }
-                do { try moveRecordingExclusively(from: from, to: to) } catch {
-                    try restoreDisplaced(journal, directory: directory)
-                    throw error
-                }
-            })
-            try reached(.published)
-            outcome = (published, try complete(journal, journalURL: journalURL, directory: directory, reached: reached))
         }
         guard let outcome else { throw CaptureError("The replacement did not complete.") }
         return outcome
@@ -220,7 +236,9 @@ enum Replacement {
               RecordingIdentity.read(output) == journal.stagedIdentity else {
             throw CaptureError("The published replacement no longer matches its journal.")
         }
-        var current = try SessionFiles.load(previous.sessionID, in: directory)
+        guard var current = try SessionFiles.loadIfPresent(previous.sessionID, in: directory) else {
+            throw CaptureError("The session metadata disappeared before replacement could commit.")
+        }
         let committed = current.audioIdentity == journal.stagedIdentity
         guard committed || (current.audioIdentity == journal.sourceAudioIdentity && current.audioFilename == journal.sourceAudio) else {
             throw CaptureError("The recording changed while a replacement was pending.")

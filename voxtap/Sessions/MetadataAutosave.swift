@@ -77,6 +77,20 @@ final class MetadataAutosave {
         return edit.state.isSaved
     }
 
+    /// Validate the source before flushing edits, while legacy markers still use their original timeline.
+    func establishCanonical(_ source: RecordingFile, fallback: SessionMetadata, in directory: URL) throws -> SessionMetadata {
+        let key = Key(directory: directory, recording: fallback.sessionID.uuidString)
+        let flushEdits: (() throws -> Void)?
+        if state(for: key)?.isSaved == false {
+            flushEdits = {
+                guard self.flush(key) else { throw CaptureError("Save pending session edits before changing the recording.") }
+            }
+        } else { flushEdits = nil }
+        let item = try SessionFiles.establishCanonical(source, fallback: fallback, in: directory, flushEdits: flushEdits)
+        if value(for: key) != nil, value(for: key) != item { adopt(item, for: key) }
+        return item
+    }
+
     @discardableResult
     func flush() -> Bool {
         var saved = true

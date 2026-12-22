@@ -416,12 +416,7 @@ struct TrimEditor: View {
                     guard !controller.processing.jobs.contains(where: { !$0.state.isFinished && $0.request.sourceSessionID == subject.metadata.sessionID }) else {
                         throw CaptureError("Wait for this recording's delivery to finish before replacing it.")
                     }
-                    let key = MetadataAutosave.Key(directory: subject.directory, recording: subject.id)
-                    guard controller.metadata.flush(key) else { throw CaptureError("Save pending session edits before replacing.") }
-                    let metadata = try SessionFiles.load(subject.metadata.sessionID, in: subject.directory)
-                    guard metadata.audioIdentity == subject.file.identity else {
-                        throw CaptureError("The recording changed while the trim editor was open. Reopen it to select a range.")
-                    }
+                    let metadata = try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: subject.directory)
                     let (_, derived) = try await reviewWork {
                         try Replacement.replace(source: subject.url, sourceMetadata: metadata, sourceStatus: subject.captureStatus,
                                                 captureNotes: subject.captureNotes, range: range, format: format, title: title,
@@ -639,11 +634,11 @@ struct ConvertSheet: View {
         let request = AudioProcessingRequest(source: subject.url, sourceSessionID: subject.metadata.sessionID,
                                              sourceIdentity: subject.file.identity, frameRange: selected,
                                              format: format, destination: destination, flacCompressionLevel: level)
-        let session = subject.metadata.sessionID, directory = subject.directory, library = otherFolder == nil && subject.inLibrary
+        let library = otherFolder == nil && subject.inLibrary
         job = controller.processing.enqueue(request, title: subject.title, kind: .batch) { job, outcome in
             guard library, case .success(let result) = outcome else { return }
-            controller.recordRendition(result, at: job.request.destination, role: .alternative, session: session,
-                                       directory: directory, sourceIdentity: subject.file.identity)
+            controller.recordRendition(result, at: job.request.destination, source: subject.file,
+                                       fallback: subject.metadata, directory: subject.directory)
         }
     }
 }
@@ -746,12 +741,11 @@ struct BatchConvertSheet: View {
             reserved.insert(destination.path)
             let request = AudioProcessingRequest(source: audio, sourceSessionID: entry.sessionID, sourceIdentity: file.identity, format: format,
                                                  destination: destination, flacCompressionLevel: level)
-            let library = otherFolder == nil && entry.metadata != nil
-            let session = entry.sessionID, directory = audio.deletingLastPathComponent()
+            let fallback = otherFolder == nil && entry.sessionID != nil ? entry.processingMetadata() : nil
             controller.processing.enqueue(request, title: entry.title, kind: .batch, batch: batch) { job, outcome in
-                guard library, let session, case .success(let result) = outcome else { return }
-                controller.recordRendition(result, at: job.request.destination, role: .alternative, session: session,
-                                           directory: directory, sourceIdentity: file.identity)
+                guard let fallback, case .success(let result) = outcome else { return }
+                controller.recordRendition(result, at: job.request.destination, source: file,
+                                           fallback: fallback, directory: audio.deletingLastPathComponent())
             }
         }
         controller.activeBatch = batch

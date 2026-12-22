@@ -1,5 +1,39 @@
 # VoxTap — Recording lifecycle and file management
 
+## Phase C.2.3 legacy replacement and integration checks
+
+Reviewed revision: `ee6a0a5fcad9de7dd03c9bfcb0dd9c77c95eb5b8`. The library could open legacy audio with an observed file identity, but the editor required that identity to be present in a sidecar before it could replace the recording. Three disposable probes ran the reviewed editor's gate verbatim. A manifest-only CAF and a UUID-named CAF both threw Cocoa error 260 when loading the missing sidecar. An annotated sidecar without an identity decoded, then failed the identity guard. All three corresponding end-to-end replacement regressions pass after the correction. [Independent review](https://github.com/phooning/voxtap/pull/1#pullrequestreview-6450761924) · [Integration review](https://github.com/phooning/voxtap/pull/1#pullrequestreview-6450816656)
+
+- Canonical preparation checks the observed source identity under the session metadata lock. A missing sidecar can be established from the matching manifest or UUID filename. A readable identity-less sidecar can supply the filename and annotations. Ambiguous candidates and competing session claims fail. Unreadable, malformed, unsupported and non-regular sidecars fail without being replaced.
+- Preparation keeps the session UUID and current metadata. It flushes pending edits on the original timeline before persisting a legacy identity, and a repeated preparation leaves the same sidecar in place. Legacy ownership checks inspect the directory on initial association. A matching modern association needs only its own file and sidecar.
+- Conversion and sample verification run outside the lock. Replacement rechecks the source and reads the latest canonical sidecar under the lock immediately before publication. It checks for pending delivery or rename journals and keeps the lock through the journal, exclusive move and canonical commit. The archive retains the original audio and prior metadata. Recovery uses the original and derivative identities already recorded in the journal. File identity checks cover ordinary moves and path reuse. They cannot make operations atomic against arbitrary external writers.
+- Single and batch whole-file conversion share canonical preparation when linking a verified rendition to an existing library session. This also fixes verified files becoming unlinked for legacy sessions. Capture, PCM processing and the real-time path use the same code as the reviewed revision.
+
+The 12 added tests cover manifest-only and UUID-only files, annotated identity-less sidecars, matching and conflicting modern identities, removed and reused sources, invalid sidecars, competing claims, pending notes and marker edits, idempotency, a canonical change during encoding, rollback after displacement, roll-forward after publication, and rendition linking. Successful replacements are checked for exact samples, frame counts, stable UUID and creation date, retained annotations, rebased marker IDs, archived original bytes and a single library entry. Existing completion, playback, marker timeline, publication, concurrent recovery and repeated replacement regressions passed in both configurations.
+
+| Check | Reviewed revision | Phase C.2.3 |
+| --- | --- | --- |
+| Debug build and full XCTest suite | Build succeeded. 78 passed, 16 failed, 4 skipped (98 total). | Build succeeded. 90 passed, 16 failed, 4 skipped (110 total). |
+| Optimized Release build and full XCTest suite | Build succeeded. 78 passed, 16 failed, 4 skipped (98 total). | Build succeeded. 90 passed, 16 failed, 4 skipped (110 total). |
+| New regression tests | All three reproduction probes failed at the reviewed gate. | All 12 passed in both configurations. |
+| SIGKILL matrix, system case-insensitive APFS | 27/30 recovered. | 27/30 recovered. All 13 replacement cases and 14 delivery cases passed. |
+| Dedicated case-sensitive and case-insensitive APFS images | Both image types failed to create with `Device not configured`. | The same host restriction prevented both volume runs. |
+| Manual Release workflow |  | A disposable ad hoc-signed app with a fixture-only library failed to launch through LaunchServices (`-10827`). A direct launch exited with status 134 before the workflow could run. |
+
+Both revisions ran on macOS 27.3 with Xcode 27.3 using disposable build directories. Debug used Apple's standalone XCTest runner. Release used the same optimized Xcode objects relinked into a disposable, ad hoc-signed test library for the standalone runner. The four skips are the existing opt-in throughput, GUI profiling and screenshot tests. The same 16 test cases failed in all four runs. The matrix failed at delete-original `originalTrashed`, `cleanupRecorded` and the uninterrupted delete-original case because Trash access was denied.
+
+| Affected tests | Observed failure |
+| --- | --- |
+| `AudioProcessingTests.testFailuresCancellationAndCollisionsPreserveSourceAndLeaveNoPartialOutput` | The test treated `CLIP.WAV` as free, then the processor rejected it as a collision. A separate probe confirmed case-insensitive lookup on the system test volume. The contradictory lookup inside this test remains unexplained. |
+| `AudioProcessingTests.testFLACCapabilityProbeEncodesAndDecodesRealStreams`, `testFLACShortStreamsCompressionLevelsAndRejectedOptions`, `testFloatQuantizationToWAVAndFLACMatchesReferenceAndCountsWarnings`, `testIndependentReferenceDecoderAcceptsNativeFLAC`, `testTrimRangesAreFrameExactForEveryBoundaryAndChannelOrder` | The FLAC capability probe reported no available integer encoding depths. The FLAC encode step rejected the requested depth. |
+| `AudioProcessingTests.testIntegerSourcesPreserveValuesAcrossFLACWAVAndALAC` | FLAC 24-bit output was unavailable. A subsequent open of the expected output failed. |
+| `DerivativeLibraryTests.testDeliveryRecordsRenditionAndFailureKeepsNativeRecording`, `testLibraryGroupsRenditionsAndRecognizesLegacyAndMissingFiles`, `testQueueRunsSequentiallyDefersDuringRecordingAndIsolatesFailures`, `testRecordingStartDefersRunningConversionAndRestartsItAfterwards`, `testSaveAsNewCreatesIndependentVerifiedDerivativeAndKeepsSourceUnchanged` | These cases require successful FLAC delivery, conversion or derivative generation. The FLAC encoder was unavailable, leaving failed jobs or missing outputs. |
+| `ProductPCMTests.test24BitExportClipsAndRoundsAndALACDecodesIdenticalIntegerPCM` | The native ALAC encoder failed to resolve with AudioToolbox status `1718449215`. |
+| `RecordingLifecycleTests.testDeliveryInEveryFormatAndRetentionModeHasOneCorrectEntry` | Trash permission denied in deletion cases and the expected ALAC delivery was absent. |
+| `RecordingLifecycleTests.testFailureAtEveryDeliveryBoundaryRecoversIdempotently`, `testRecordingStartAroundPublicationDeliversExactlyOnce` | Trash denied access, so cleanup and original-archive assertions failed. |
+
+**Conditionally qualified.** The targeted compatibility, identity and recovery checks pass. Clean codec and Trash runs, the dedicated APFS runs, the mixed-case test discrepancy and the manual Release workflow remain open for independent integration review.
+
 ## Phase C.2.2 independent review remediation
 
 Tested on 21 December 2026 with macOS 27.3 and Xcode 27.3. The reviewed revision was `8cc877a24a7425e52538c258919100856c6cac09`. Both P1 cases reproduced on that revision and pass after remediation. Release qualification remains open because the full suites and recovery matrix encountered environment failures and the live checks did not complete. [Independent review](https://github.com/phooning/voxtap/pull/1#pullrequestreview-6446813362)

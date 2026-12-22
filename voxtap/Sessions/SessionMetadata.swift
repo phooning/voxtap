@@ -172,8 +172,68 @@ enum SessionFiles {
     }
 
     static func loadIfPresent(_ id: UUID, in directory: URL) throws -> SessionMetadata? {
-        do { return try load(id, in: directory) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        let sidecar = url(directory, id, ".user.json")
+        var info = stat()
+        let failure: Int32? = try sidecar.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw CaptureError("The session metadata path is invalid.") }
+            return lstat(path, &info) == 0 ? nil : errno
+        }
+        if let failure {
+            if failure == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw CaptureError("Session metadata is not a regular file.")
+        }
+        return try load(id, in: directory)
+    }
+
+    /// Establishes a canonical reference before a same-session operation can change its files.
+    static func establishCanonical(_ source: RecordingFile, fallback: SessionMetadata, in directory: URL,
+                                   flushEdits: (() throws -> Void)? = nil) throws -> SessionMetadata {
+        try exclusively {
+            let id = fallback.sessionID
+            let filename = source.url.lastPathComponent
+            guard source.url.deletingLastPathComponent().resolvingSymlinksInPath() == directory.resolvingSymlinksInPath() else {
+                throw CaptureError("Only recordings in the library folder have a canonical session file.")
+            }
+            try source.check()
+            var stored = try loadIfPresent(id, in: directory)
+            if stored?.audioIdentity == nil {
+                try RecordingLibrary.validateLegacySource(source, session: id, metadata: stored, in: directory)
+                if stored == nil {
+                    guard fallback.derivation == nil, fallback.renditions?.isEmpty != false,
+                          fallback.timelineIdentity == nil, fallback.originalArchive == nil,
+                          fallback.retainedOriginal == nil else {
+                        throw CaptureError("The session metadata disappeared. Refresh the library before retrying.")
+                    }
+                }
+            }
+            func validate(_ item: SessionMetadata?) throws {
+                guard let identity = item?.audioIdentity else { return }
+                guard identity == source.identity,
+                      let prior = child(item?.audioFilename, of: directory),
+                      prior.lastPathComponent == filename || RecordingIdentity.read(prior) != identity else {
+                    throw CaptureError("The canonical recording changed. Refresh the library before retrying.")
+                }
+            }
+            try validate(stored)
+            if let flushEdits {
+                try flushEdits()
+                try source.check()
+                stored = try loadIfPresent(id, in: directory)
+                try validate(stored)
+            }
+            var item = stored ?? fallback
+            if item.audioIdentity != source.identity || item.audioFilename != filename || stored == nil {
+                item.audioIdentity = source.identity
+                item.audioFilename = filename
+                try save(item, in: directory)
+                // Return the persisted representation, including the dates used by provenance and autosave.
+                return try load(id, in: directory)
+            }
+            return item
+        }
     }
 
     static func url(_ directory: URL, _ id: UUID, _ suffix: String) -> URL {

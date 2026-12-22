@@ -245,8 +245,7 @@ enum RecordingLibrary {
             try Task.checkCancellation()
             let details = metadata[id]
             let report = captures[id]?.0
-            let knownNames = [details?.audioFilename, report?.outputFilename, "VoxTap-\(id.uuidString).caf",
-                              "VoxTap-\(id.uuidString).incomplete.caf", "VoxTap-\(id.uuidString).inprogress.caf"].compactMap { $0 }
+            let knownNames = sessionAudioNames(id, metadata: details, capture: report)
             let linkedAudio: AudioEntry?
             if let identity = details?.audioIdentity {
                 linkedAudio = knownNames.compactMap { audio[$0] }.first { $0.identity == identity }
@@ -303,6 +302,58 @@ enum RecordingLibrary {
                                             status: status(item.url, report: nil, derivation: nil), metadataWarning: nil))
         }
         return sorted(entries, by: .date)
+    }
+
+    /// Checks the library's existing legacy naming evidence before persisting an observed identity.
+    static func validateLegacySource(_ source: RecordingFile, session: UUID, metadata: SessionMetadata?,
+                                     in directory: URL) throws {
+        let filename = source.url.lastPathComponent
+        func capture(_ id: UUID) throws -> CaptureIndex? {
+            let url = SessionFiles.url(directory, id, ".json")
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            guard RecordingIdentity.read(url) != nil else { throw CaptureError("The capture manifest is not a regular file.") }
+            let index = try SessionFiles.read(CaptureIndex.self, from: url)
+            guard index.id == id else { throw CaptureError("The capture manifest identifier does not match the session.") }
+            return index
+        }
+        let candidates = sessionAudioNames(session, metadata: metadata, capture: try capture(session))
+        guard (sessionID(filename) ?? session) == session, candidates.contains(filename),
+              metadata?.audioFilename == nil || metadata?.audioFilename == filename else {
+            throw CaptureError("The file is not associated with this legacy session.")
+        }
+        let available = Set(candidates.compactMap { name -> String? in
+            guard let url = SessionFiles.child(name, of: directory), RecordingIdentity.read(url) != nil else { return nil }
+            return name
+        })
+        guard available == [filename] else { throw CaptureError("This legacy session has multiple possible source files.") }
+
+        // Legacy paths carry no owner. Check competing session claims only when first assigning an identity.
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        let others = Set(names.compactMap { name -> UUID? in
+            guard let id = sessionID(name), id != session,
+                  name == SessionFiles.url(directory, id, ".user.json").lastPathComponent ||
+                  name == SessionFiles.url(directory, id, ".json").lastPathComponent else { return nil }
+            return id
+        })
+        for id in others {
+            let other = try? SessionFiles.loadIfPresent(id, in: directory)
+            if let identity = other?.audioIdentity {
+                guard identity != source.identity else { throw CaptureError("Another session owns this recording.") }
+            } else {
+                let claims = sessionAudioNames(id, metadata: other, capture: try? capture(id))
+                let overlaps = claims.contains { name in
+                    guard let url = SessionFiles.child(name, of: directory) else { return false }
+                    return RecordingIdentity.read(url) == source.identity
+                }
+                guard !overlaps else { throw CaptureError("Multiple sessions claim this legacy recording.") }
+            }
+        }
+    }
+
+    private static func sessionAudioNames(_ id: UUID, metadata: SessionMetadata?, capture: CaptureIndex?) -> [String] {
+        let prefix = "VoxTap-\(id.uuidString)"
+        return [metadata?.audioFilename, capture?.outputFilename, prefix + ".caf",
+                prefix + ".incomplete.caf", prefix + ".inprogress.caf"].compactMap { $0 }
     }
 
     static func sorted(_ entries: [LibraryRecording], by field: Sort) -> [LibraryRecording] {

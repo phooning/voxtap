@@ -486,3 +486,297 @@ final class RecordingLifecycleTests: XCTestCase {
         XCTAssertEqual(try RecordingLibrary.scan(directory).filter { $0.metadata != nil }.map(\.audio), [renamed])
     }
 }
+
+extension RecordingLifecycleTests {
+    private enum SourceCase {
+        case manifestOnly, uuidOnly, identitylessSidecar, modern
+    }
+
+    private func legacyFixture(_ kind: SourceCase, in directory: URL) throws -> (SessionMetadata, URL, [UInt8]) {
+        var (item, audio, pcm) = try c21Session(directory)
+        let sidecar = SessionFiles.url(directory, item.sessionID, ".user.json")
+        let manifest = SessionFiles.url(directory, item.sessionID, ".json")
+        switch kind {
+        case .manifestOnly:
+            try FileManager.default.removeItem(at: sidecar)
+            let original = try Data(contentsOf: manifest)
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+            fields["startedAt"] = "2026-12-21T21:00:00.000Z"
+            try JSONSerialization.data(withJSONObject: fields).write(to: manifest)
+        case .uuidOnly:
+            let named = SessionFiles.url(directory, item.sessionID, ".caf")
+            try FileManager.default.moveItem(at: audio, to: named)
+            try FileManager.default.removeItem(at: manifest)
+            try FileManager.default.removeItem(at: sidecar)
+            audio = named
+        case .identitylessSidecar:
+            item.audioIdentity = nil
+            try SessionFiles.save(item, in: directory)
+        case .modern: break
+        }
+        return (item, audio, pcm)
+    }
+
+    @MainActor
+    private func trimSubject(_ id: UUID, controller: AppController) throws -> ProcessingSubject {
+        let entry = try XCTUnwrap(RecordingLibrary.scan(controller.directory).first { $0.sessionID == id })
+        let subject = try XCTUnwrap(ProcessingSubject(entry: entry, controller: controller))
+        XCTAssertTrue(subject.inLibrary)
+        return subject
+    }
+
+    @MainActor
+    private func verifyReplacement(_ kind: SourceCase) throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (item, audio, pcm) = try legacyFixture(kind, in: directory)
+        let controller = AppController(recordingDirectory: directory)
+        let subject = try trimSubject(item.sessionID, controller: controller)
+        let expected = try SessionFiles.loadIfPresent(item.sessionID, in: directory) ?? subject.metadata
+        if kind == .manifestOnly {
+            XCTAssertEqual(expected.createdAt, Date(timeIntervalSince1970: 1_797_886_800))
+            XCTAssertEqual(expected.sourceApplication, item.sourceApplication)
+        }
+        let prepared = try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory)
+        let range: Range<UInt64> = 4_800..<43_200
+        let original = try Data(contentsOf: audio)
+        let (output, result) = try Replacement.replace(source: subject.url, sourceMetadata: prepared,
+            sourceStatus: subject.captureStatus, captureNotes: subject.captureNotes, range: range, format: .caf,
+            title: audio.deletingPathExtension().lastPathComponent, directory: directory, preservingSession: true)
+        let persisted = try SessionFiles.load(item.sessionID, in: directory)
+        let (reader, actual) = try c2Decode(output)
+        XCTAssertEqual(output, audio)
+        XCTAssertEqual(reader.frames, UInt64(range.count))
+        XCTAssertEqual(actual, Array(pcm[4_800 * 8..<43_200 * 8]))
+        XCTAssertEqual(persisted.sessionID, item.sessionID)
+        XCTAssertEqual(persisted.createdAt.timeIntervalSince1970, expected.createdAt.timeIntervalSince1970, accuracy: 0.00051)
+        XCTAssertEqual(persisted.sourceApplication, expected.sourceApplication)
+        XCTAssertEqual(persisted.audioFilename, output.lastPathComponent)
+        XCTAssertEqual(persisted.audioIdentity, RecordingIdentity.read(output))
+        XCTAssertNotEqual(persisted.audioIdentity, subject.file.identity)
+        XCTAssertEqual(persisted.notes, expected.notes)
+        XCTAssertEqual(persisted.tags, expected.tags)
+        XCTAssertEqual(persisted.favorite, expected.favorite)
+        let markers = expected.markers.filter { range.contains($0.framePosition) }
+        XCTAssertEqual(persisted.markers.map(\.id), markers.map(\.id))
+        XCTAssertEqual(persisted.markers.map(\.framePosition), markers.map { $0.framePosition - range.lowerBound })
+        let archive = directory.appendingPathComponent(try XCTUnwrap(result.originalArchive))
+        XCTAssertEqual(try Data(contentsOf: archive.appendingPathComponent(audio.lastPathComponent)), original)
+        XCTAssertEqual(try SessionFiles.load(item.sessionID, in: archive), prepared)
+        let entries = try RecordingLibrary.scan(directory)
+        XCTAssertEqual(entries.map(\.id), [item.sessionID.uuidString])
+        XCTAssertNil(entries.first?.metadataWarning)
+        XCTAssertFalse(try names(directory).contains { $0.hasSuffix(".replace.json") || $0.hasPrefix(".voxtap-process-") })
+    }
+
+    @MainActor func testReplaceManifestOnlyLegacyCAF() throws { try verifyReplacement(.manifestOnly) }
+    @MainActor func testReplaceUUIDNamedCAFWithoutSidecar() throws { try verifyReplacement(.uuidOnly) }
+    @MainActor func testReplaceIdentitylessSidecarPreservesAnnotations() throws { try verifyReplacement(.identitylessSidecar) }
+    @MainActor func testReplaceModernSidecarWithMatchingIdentity() throws { try verifyReplacement(.modern) }
+
+    @MainActor
+    func testLegacyPreparationIsIdempotentAndFlushesPendingEdits() throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (original, _, _) = try legacyFixture(.identitylessSidecar, in: directory)
+        let controller = AppController(recordingDirectory: directory)
+        let subject = try trimSubject(original.sessionID, controller: controller)
+        var edited = original
+        edited.notes = "Saved just before replacing"
+        edited.tags = ["current"]
+        edited.favorite = false
+        edited.markers[1].label = "Current marker"
+        let key = MetadataAutosave.Key(directory: directory, recording: subject.id)
+        controller.metadata.stage(edited, replacing: original, for: key)
+        let prepared = try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory)
+        let sidecar = SessionFiles.url(directory, original.sessionID, ".user.json")
+        let before = try Data(contentsOf: sidecar)
+        XCTAssertEqual(prepared.notes, edited.notes)
+        XCTAssertEqual(prepared.tags, edited.tags)
+        XCTAssertEqual(prepared.favorite, edited.favorite)
+        XCTAssertEqual(prepared.markers, edited.markers)
+        XCTAssertEqual(try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory), prepared)
+        XCTAssertEqual(try Data(contentsOf: sidecar), before)
+
+        let (_, replaced) = try Replacement.replace(source: subject.url, sourceMetadata: prepared, sourceStatus: "Complete",
+            captureNotes: [], range: 4_800..<43_200, format: .caf, title: "Practice", directory: directory,
+            preservingSession: true)
+        XCTAssertEqual(replaced.notes, edited.notes)
+        XCTAssertEqual(replaced.tags, edited.tags)
+        XCTAssertEqual(replaced.favorite, edited.favorite)
+        XCTAssertEqual(replaced.markers.map(\.id), [edited.markers[1].id])
+        XCTAssertEqual(replaced.markers.map(\.label), ["Current marker"])
+        XCTAssertEqual(replaced.markers.map(\.framePosition), [25_200])
+    }
+
+    @MainActor
+    func testRejectConflictingCanonicalIdentityAfterEditorOpens() throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var (item, audio, _) = try legacyFixture(.modern, in: directory)
+        let controller = AppController(recordingDirectory: directory)
+        let subject = try trimSubject(item.sessionID, controller: controller)
+        let (_, other, _) = try c21Session(directory, title: "Unrelated")
+        item.audioIdentity = RecordingIdentity.read(other)
+        item.audioFilename = other.lastPathComponent
+        try SessionFiles.save(item, in: directory)
+        let sidecar = SessionFiles.url(directory, item.sessionID, ".user.json")
+        let state = try [sidecar, audio, other].map { try Data(contentsOf: $0) }
+        XCTAssertThrowsError(try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory))
+        XCTAssertEqual(try [sidecar, audio, other].map { try Data(contentsOf: $0) }, state)
+    }
+
+    @MainActor
+    func testRejectRemovedOrReusedSourceAfterEditorOpens() throws {
+        for reuse in [false, true] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (item, audio, _) = try legacyFixture(.manifestOnly, in: directory)
+            let controller = AppController(recordingDirectory: directory)
+            let subject = try trimSubject(item.sessionID, controller: controller)
+            let moved = directory.appendingPathComponent("Moved.caf")
+            let original = try Data(contentsOf: audio)
+            try FileManager.default.moveItem(at: audio, to: moved)
+            let unrelated = Data("Unrelated audio path contents".utf8)
+            if reuse { try unrelated.write(to: audio) }
+            let before = try names(directory)
+            XCTAssertThrowsError(try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory))
+            XCTAssertEqual(try names(directory), before)
+            XCTAssertEqual(try Data(contentsOf: moved), original)
+            if reuse { XCTAssertEqual(try Data(contentsOf: audio), unrelated) }
+        }
+    }
+
+    @MainActor
+    func testRejectInvalidOrUnreadableSidecarWithoutOverwriting() throws {
+        for payload in ["not JSON", #"{"sessionID":"wrong identifier"}"#, "Unreadable", "Unsupported"] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (item, audio, _) = try legacyFixture(.manifestOnly, in: directory)
+            let controller = AppController(recordingDirectory: directory)
+            let subject = try trimSubject(item.sessionID, controller: controller)
+            let sidecar = SessionFiles.url(directory, item.sessionID, ".user.json")
+            if payload == "Unsupported" {
+                var unsupported = item
+                unsupported.metadataSchemaVersion = 2
+                try SessionFiles.save(unsupported, in: directory)
+            } else {
+                try Data(payload.utf8).write(to: sidecar)
+            }
+            let bytes = try Data(contentsOf: sidecar)
+            let original = try Data(contentsOf: audio)
+            if payload == "Unreadable" {
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: sidecar.path)
+                XCTAssertThrowsError(try Data(contentsOf: sidecar))
+            }
+            XCTAssertThrowsError(try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory))
+            if payload == "Unreadable" { try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sidecar.path) }
+            XCTAssertEqual(try Data(contentsOf: sidecar), bytes)
+            XCTAssertEqual(try Data(contentsOf: audio), original)
+        }
+    }
+
+    @MainActor
+    func testRejectAmbiguousLegacySource() throws {
+        for competingSession in [false, true] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (item, audio, _) = try legacyFixture(.manifestOnly, in: directory)
+            let controller = AppController(recordingDirectory: directory)
+            let subject = try trimSubject(item.sessionID, controller: controller)
+            if competingSession {
+                var other = SessionMetadata(title: "Other session", source: "Fixture")
+                other.audioFilename = audio.lastPathComponent
+                try SessionFiles.save(other, in: directory)
+            } else {
+                try FileManager.default.copyItem(at: audio, to: SessionFiles.url(directory, item.sessionID, ".caf"))
+            }
+            let before = try names(directory)
+            let original = try Data(contentsOf: audio)
+            XCTAssertThrowsError(try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory))
+            XCTAssertEqual(try names(directory), before)
+            XCTAssertEqual(try Data(contentsOf: audio), original)
+        }
+    }
+
+    @MainActor
+    func testReplacementRejectsCanonicalChangeDuringConversion() throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (item, audio, _) = try legacyFixture(.manifestOnly, in: directory)
+        let controller = AppController(recordingDirectory: directory)
+        let subject = try trimSubject(item.sessionID, controller: controller)
+        let prepared = try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory)
+        let delivered = directory.appendingPathComponent("Delivered.wav")
+        let result = try AudioProcessor.process(.init(source: audio, format: .wav, destination: delivered))
+        var promotion = prepared
+        promotion.audioIdentity = result.outputIdentity
+        promotion.audioFilename = delivered.lastPathComponent
+        promotion.timelineIdentity = prepared.audioIdentity
+        let promoted = promotion
+        let original = try Data(contentsOf: audio)
+        let before = try names(directory)
+        XCTAssertThrowsError(try Replacement.replace(source: audio, sourceMetadata: prepared, sourceStatus: "Complete",
+            captureNotes: [], range: 4_800..<43_200, format: .caf, title: "Practice", directory: directory,
+            preservingSession: true, progress: { stage, value in
+                if stage == .converting && value == 1 {
+                    try? SessionFiles.exclusively { try SessionFiles.save(promoted, in: directory) }
+                }
+            }))
+        XCTAssertEqual(try SessionFiles.load(item.sessionID, in: directory), promoted)
+        XCTAssertEqual(try Data(contentsOf: audio), original)
+        XCTAssertEqual(try names(directory), before)
+    }
+
+    @MainActor
+    func testInterruptedLegacyReplacementRollsBackOrCommits() throws {
+        for stage: Replacement.Stage in [.displaced, .published] {
+            let directory = try c2Fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let (item, audio, pcm) = try legacyFixture(.identitylessSidecar, in: directory)
+            let controller = AppController(recordingDirectory: directory)
+            let subject = try trimSubject(item.sessionID, controller: controller)
+            let prepared = try controller.metadata.establishCanonical(subject.file, fallback: subject.metadata, in: directory)
+            XCTAssertThrowsError(try Replacement.replace(source: audio, sourceMetadata: prepared, sourceStatus: "Complete",
+                captureNotes: [], range: 4_800..<43_200, format: .caf, title: "Practice", directory: directory,
+                failAfter: stage, preservingSession: true)) { error in
+                XCTAssertTrue(error is Replacement.SimulatedCrash)
+            }
+            for _ in 0..<2 {
+                let entries = try RecordingLibrary.scan(directory)
+                XCTAssertEqual(entries.map(\.id), [item.sessionID.uuidString])
+                XCTAssertNil(entries.first?.metadataWarning)
+                let saved = try SessionFiles.load(item.sessionID, in: directory)
+                XCTAssertEqual(saved.notes, item.notes)
+                XCTAssertEqual(saved.createdAt, item.createdAt)
+                XCTAssertEqual(saved.audioIdentity, RecordingIdentity.read(audio))
+                XCTAssertEqual(try c2Decode(audio).1, stage == .displaced ? pcm : Array(pcm[4_800 * 8..<43_200 * 8]))
+                if stage == .published {
+                    XCTAssertEqual(saved.markers.map(\.id), [item.markers[1].id])
+                    let archive = directory.appendingPathComponent(try XCTUnwrap(saved.originalArchive))
+                    XCTAssertEqual(try c2Decode(archive.appendingPathComponent(audio.lastPathComponent)).1, pcm)
+                } else { XCTAssertEqual(saved, prepared) }
+                XCTAssertFalse(try names(directory).contains { $0.hasSuffix(".replace.json") || $0.hasPrefix(".voxtap-process-") })
+            }
+        }
+    }
+
+    @MainActor
+    func testWholeFileConversionLinksRenditionToLegacySession() throws {
+        let directory = try c2Fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (item, audio, pcm) = try legacyFixture(.identitylessSidecar, in: directory)
+        let controller = AppController(recordingDirectory: directory)
+        let subject = try trimSubject(item.sessionID, controller: controller)
+        let output = directory.appendingPathComponent("Converted.wav")
+        let result = try AudioProcessor.process(.init(source: audio, sourceIdentity: subject.file.identity, format: .wav, destination: output))
+        controller.recordRendition(result, at: output, source: subject.file, fallback: subject.metadata, directory: directory)
+        XCTAssertNil(controller.exportError)
+        let saved = try SessionFiles.load(item.sessionID, in: directory)
+        XCTAssertEqual(saved.audioIdentity, subject.file.identity)
+        XCTAssertEqual(saved.notes, item.notes)
+        XCTAssertEqual(saved.renditions?.map(\.filename), [output.lastPathComponent])
+        XCTAssertEqual(try c2Decode(output).1, pcm)
+        XCTAssertEqual(try RecordingLibrary.scan(directory).map(\.id), [item.sessionID.uuidString])
+    }
+}

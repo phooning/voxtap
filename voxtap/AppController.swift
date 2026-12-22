@@ -391,18 +391,27 @@ final class AppController: NSObject {
     }
 
     /// Adds a verified, non-destructive alternative rendition to its session.
-    func recordRendition(_ result: AudioProcessingResult, at url: URL, role: AudioRendition.Role, session: UUID,
-                         directory: URL, sourceIdentity: RecordingIdentity) {
+    func recordRendition(_ result: AudioProcessingResult, at url: URL, source: RecordingFile,
+                         fallback: SessionMetadata, directory: URL) {
         defer { libraryRevision += 1 }
+        let key = MetadataAutosave.Key(directory: directory, recording: fallback.sessionID.uuidString)
+        var saved = true
         do {
-            try updateSession(session, in: directory) { item in
-                guard item.audioIdentity == sourceIdentity, RecordingIdentity.read(url) == result.outputIdentity else {
-                    throw CaptureError("The recording changed before its converted file could be linked.")
+            let item = try SessionFiles.exclusively {
+                guard RecordingIdentity.read(url) == result.outputIdentity else {
+                    throw CaptureError("The converted file changed before it could be linked.")
+                }
+                var item = try SessionFiles.establishCanonical(source, fallback: fallback, in: directory) {
+                    saved = self.metadata.flush(key)
                 }
                 var renditions = item.renditions ?? []
-                renditions.append(AudioRendition(role: role, url: url, result: result))
+                renditions.append(AudioRendition(role: .alternative, url: url, result: result))
                 item.renditions = renditions
+                item.updatedAt = Date()
+                try SessionFiles.save(item, in: directory)
+                return item
             }
+            if saved { metadata.adopt(item, for: key) }
         } catch {
             exportError = "The converted file was saved, but the library could not record it. \(error.localizedDescription)"
         }
